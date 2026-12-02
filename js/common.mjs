@@ -1,4 +1,4 @@
-// Pieces shared by the Pi, Oh My Pi and OpenClaw adapters.
+// Pieces shared by the Pi, Oh My Pi, OpenClaw, OpenCode and DeepSeek Harness adapters.
 import * as E from "./engine.mjs";
 
 /** PURE_LANGUAGE_DEBUG=1 prints one line per hook call to stderr (no answer text). */
@@ -243,4 +243,14 @@ export function displayText(text, turn, cfg) {
     }
   }
   return E.cleanLocal(text, opts, true).text;
+}
+
+const OTHER_SCRIPT = /[^\x00-\u024F\u1E00-\u1EFF\u2000-\u2BFF\uFE00-\uFE0F\uFF00-\uFFEF]/;
+
+/** Short rule added after tool output so progress notes stay in the answer language. */
+export function toolReminder(turn, output, cfg) {
+  if (!cfg.tool_reminder || !turn || turn.skip || !output || !String(output).trim()) return "";
+  if (turn.target === "en" && !OTHER_SCRIPT.test(String(output))) return "";
+  const req = E.requestedLanguages(turn.text || "");
+  return E.guardFor(turn.target, new Set([turn.target, ...req]), false);
 }

@@ -5,8 +5,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import piExt, { _setAiForTests, _agentDirs } from "../../js/pi-extension.mjs";
 import openclaw from "../../js/openclaw.mjs";
+import opencode from "../../js/opencode.mjs";
+import dsh from "../../js/dsh.mjs";
 import * as E from "../../js/engine.mjs";
-import { _resetPause, Turns, cleanAnswer, displayText } from "../../js/common.mjs";
+import { _resetPause, Turns, cleanAnswer, displayText, toolReminder } from "../../js/common.mjs";
 import { loadSettings } from "../../js/settings.mjs";
 
 beforeEach(() => _resetPause());
@@ -510,11 +512,450 @@ test("openclaw user mention of [pure-language] starts new turn and isolated time
 });
 
 test("loadSettings validates numeric, boolean, and stop_action fields independently", () => {
-  const cfg = loadSettings([], { timeout: true, max_lines: 14, stop_min_hits: "", rewrite: "false", stop_action: "bad", mark: "yes" });
+  const cfg = loadSettings([], {
+    timeout: true, max_lines: 14, stop_min_hits: "", rewrite: "false",
+    tool_reminder: "no", stream_buffer: 0, stop_action: "bad", mark: "yes",
+  });
   assert.equal(cfg.timeout, 15);
   assert.equal(cfg.max_lines, 14);
   assert.equal(cfg.stop_min_hits, 1);
   assert.equal(cfg.rewrite, true);
+  assert.equal(cfg.tool_reminder, true);
+  assert.equal(cfg.stream_buffer, true);
   assert.equal(cfg.stop_action, "rewrite");
   assert.equal(cfg.mark, false);
+  const off = loadSettings([], { tool_reminder: false, stream_buffer: false });
+  assert.equal(off.tool_reminder, false);
+  assert.equal(off.stream_buffer, false);
+});
+
+test("toolReminder mirrors Hermes English optimization and respects tool_reminder flag", () => {
+  const koTurn = { target: "ko", skip: false, text: "이유 알려줘" };
+  const enTurn = { target: "en", skip: false, text: "explain why" };
+  assert.match(toolReminder(koTurn, "Access is denied", { tool_reminder: true }), /한국어/);
+  assert.equal(toolReminder(koTurn, "Access is denied", { tool_reminder: false }), "");
+  assert.equal(toolReminder(enTurn, "plain ASCII output 123", { tool_reminder: true }), "");
+  assert.match(toolReminder(enTurn, "오류가 발생했습니다", { tool_reminder: true }), /English/);
+});
+
+async function fakeOpenCode(options = {}, msgsBySession = {}) {
+  const sessionHooks = {};
+  const toolHooks = {};
+  const disposed = [];
+  const synthetics = [];
+  const ctx = {
+    options,
+    session: {
+      hook: async (name, fn) => {
+        (sessionHooks[name] ??= []).push(fn);
+        return { dispose: async () => disposed.push(`session:${name}`) };
+      },
+      context: async ({ sessionID }) => msgsBySession[sessionID] ?? [],
+      synthetic: async (input) => {
+        synthetics.push(input);
+        return { id: "syn-1" };
+      },
+    },
+    tool: {
+      hook: async (name, fn) => {
+        (toolHooks[name] ??= []).push(fn);
+        return { dispose: async () => disposed.push(`tool:${name}`) };
+      },
+    },
+  };
+  const cleanup = await opencode.setup(ctx);
+  return { sessionHooks, toolHooks, disposed, synthetics, cleanup, msgsBySession };
+}
+
+test("opencode v2: prompt, deduped system guard, tool quotes + reminders, and cleanup", async () => {
+  const oc = await fakeOpenCode();
+  await oc.sessionHooks.prompt[0]({ sessionID: "oc1", prompt: { text: "명령 결과 확인해줘" } });
+  const sys = [];
+  await oc.sessionHooks.context[0]({ sessionID: "oc1", system: sys, messages: [] });
+  assert.equal(sys.length, 1);
+  assert.equal(sys[0].type, "text");
+  assert.match(sys[0].text, /한국어/);
+  // Calling context twice in the same turn must not duplicate the guard part
+  await oc.sessionHooks.context[0]({ sessionID: "oc1", system: sys, messages: [] });
+  assert.equal(sys.length, 1);
+
+  // tool.execute.after: string content, array content, plain-string output, structured object output
+  const resStr = {
+    tool: "bash", sessionID: "oc1", status: "completed",
+    result: { content: "Access is denied because the service is running." },
+  };
+  await oc.toolHooks["execute.after"][0](resStr);
+  assert.match(resStr.result.content, /한국어/);
+
+  const resArr = {
+    tool: "bash", sessionID: "oc1", status: "completed",
+    result: { content: [{ type: "text", text: "build succeeded cleanly" }] },
+  };
+  await oc.toolHooks["execute.after"][0](resArr);
+  assert.equal(resArr.result.content.length, 2);
+  assert.match(resArr.result.content[1].text, /한국어/);
+
+  const resOut = {
+    tool: "bash", sessionID: "oc1", status: "completed",
+    result: { output: "fatal: repository not found" },
+  };
+  await oc.toolHooks["execute.after"][0](resOut);
+  assert.match(resOut.result.output, /한국어/);
+
+  const structuredObj = { exitCode: 0, ok: true };
+  const resObj = {
+    tool: "json", sessionID: "oc1", status: "completed",
+    result: { output: structuredObj },
+  };
+  await oc.toolHooks["execute.after"][0](resObj);
+  assert.equal(resObj.result.output, structuredObj);
+
+  // Clean assistant reply (quoting recorded tool output verbatim) produces zero synthetics
+  const errTool = { tool: "bash", sessionID: "oc1", status: "error", error: { message: "ENOENT: no such file or directory" } };
+  await oc.toolHooks["execute.after"][0](errTool);
+
+  oc.msgsBySession.oc1 = [
+    { id: "u1", type: "user", text: "명령 결과 확인해줘" },
+    { id: "a_tool", type: "assistant", finish: "tool-calls", content: [{ type: "text", text: "Let me run one more command first." }] },
+  ];
+  await oc.sessionHooks["experimental.idle"][0]({ sessionID: "oc1", background: [] });
+  assert.equal(oc.synthetics.length, 0);
+
+  oc.msgsBySession.oc1.push(
+    { id: "a1", type: "assistant", finish: "stop", content: [{ type: "text", text: "결과는 \"Access is denied because the service is running.\" 그리고 \"ENOENT: no such file or directory\" 입니다." }] },
+  );
+  await oc.sessionHooks["experimental.idle"][0]({ sessionID: "oc1", background: [] });
+  assert.equal(oc.synthetics.length, 0);
+
+  oc.msgsBySession.oc1.push({ id: "a_err", type: "assistant", error: { message: "boom" }, content: [{ type: "text", text: "Something failed unexpectedly." }] });
+  await oc.sessionHooks["experimental.idle"][0]({ sessionID: "oc1", background: [] });
+  assert.equal(oc.synthetics.length, 0);
+
+  await oc.cleanup();
+  assert.deepEqual(oc.disposed.sort(), ["session:context", "session:experimental.idle", "session:prompt", "tool:execute.after"]);
+});
+
+test("opencode v2: experimental.idle steers correction once per turn and ignores [pure-language]", async () => {
+  const oc = await fakeOpenCode();
+  await oc.sessionHooks.prompt[0]({ sessionID: "oc2", prompt: { text: "회의 일정 알려줘" } });
+  oc.msgsBySession.oc2 = [
+    { id: "u1", type: "user", text: "회의 일정 알려줘" },
+    { id: "a1", type: "assistant", finish: "stop", content: [{ type: "text", text: "오늘 schedule은 tricky한 편입니다." }] },
+  ];
+  await oc.sessionHooks["experimental.idle"][0]({ sessionID: "oc2", background: [] });
+  assert.equal(oc.synthetics.length, 1);
+  assert.equal(oc.synthetics[0].delivery, "steer");
+  assert.equal(oc.synthetics[0].resume, true);
+  assert.match(oc.synthetics[0].text, /Restate only the sentences/);
+
+  // Repeated idle or synthetic prompt re-entry does not overwrite language or re-trigger
+  await oc.sessionHooks.prompt[0]({ sessionID: "oc2", prompt: { text: oc.synthetics[0].text } });
+  const sysAfter = [];
+  await oc.sessionHooks.context[0]({ sessionID: "oc2", system: sysAfter, messages: [] });
+  assert.match(sysAfter[0].text, /한국어/);
+  await oc.sessionHooks["experimental.idle"][0]({ sessionID: "oc2", background: [] });
+  assert.equal(oc.synthetics.length, 1);
+
+  // Wrong-language whole reply
+  const ocWhole = await fakeOpenCode();
+  await ocWhole.sessionHooks.prompt[0]({ sessionID: "oc3", prompt: { text: "채용 절차 설명해줘" } });
+  ocWhole.msgsBySession.oc3 = {
+    data: [
+      { id: "u1", type: "user", text: "채용 절차 설명해줘" },
+      { id: "a1", type: "assistant", finish: "stop", content: [{ type: "text", text: "The hiring process takes about one week from interview to final offer acceptance." }] },
+    ],
+  };
+  await ocWhole.sessionHooks["experimental.idle"][0]({ sessionID: "oc3", background: [] });
+  assert.equal(ocWhole.synthetics.length, 1);
+  assert.match(ocWhole.synthetics[0].text, /written in English/);
+});
+
+test("opencode v2: cold-start fallback infers language from context messages", async () => {
+  const oc = await fakeOpenCode();
+  const sys = [];
+  await oc.sessionHooks.context[0]({
+    sessionID: "oc-cold",
+    system: sys,
+    messages: [{ role: "user", content: [{ type: "text", text: "배포 상태 설명해줘" }] }],
+  });
+  assert.equal(sys.length, 1);
+  assert.match(sys[0].text, /한국어/);
+});
+
+function fakeDshHost(pluginConfig = {}, opts = {}) {
+  const listeners = {};
+  const sections = [];
+  const llmCalls = [];
+  const steered = [];
+
+  const ctx = {
+    on: (name, fn) => {
+      (listeners[name] ??= []).push(fn);
+      return () => {
+        const list = listeners[name] || [];
+        const i = list.indexOf(fn);
+        if (i >= 0) list.splice(i, 1);
+      };
+    },
+    systemPrompt: {
+      section: (s) => {
+        sections.push(s);
+        return () => {};
+      },
+    },
+    llm: {
+      prepareCall: async (cfgReq, signal, configure) => {
+        const info = opts.modelInfoFor?.(cfgReq) ?? {};
+        const proposed = configure ? configure({ ...cfgReq }, info) : { ...cfgReq };
+        return {
+          config: proposed,
+          stream: (req) => runStream(req),
+        };
+      },
+      stream: (req) => runStream(req),
+    },
+  };
+
+  function runStream(req) {
+    // Pass through our waterfall listeners recursively, just like LlmRuntime.stream()
+    const chain = listeners["llm/stream"] || [];
+    const dispatch = (i) => {
+      if (i < chain.length) return chain[i](req, () => dispatch(i + 1));
+      llmCalls.push(req);
+      return opts.adapterStream(req);
+    };
+    return dispatch(0);
+  }
+
+  dsh.apply(ctx, pluginConfig);
+
+  const agent = {
+    id: opts.sessionId || "dsh-s1",
+    session: { id: opts.sessionId || "dsh-s1" },
+    inbox: { nextTurn: [], nextStep: [] },
+    steer: (msg) => steered.push(msg),
+  };
+
+  const userMsg = (text, id = "u1") => ({
+    id,
+    role: "user",
+    source: { kind: "user" },
+    content: [{ type: "text", text }],
+  });
+
+  const emitInbox = (message) => {
+    for (const fn of listeners["agent/inbox/inserted"] || []) fn({ agent, message });
+  };
+
+  const assemblePrompt = () => sections.map((s) => (typeof s.text === "function" ? s.text({ agent }) : s.text)).join("\n");
+
+  const runPreStep = async (messages) => {
+    let idx = 0;
+    const next = async () => ({ kind: "enter", messages });
+    const chain = listeners["agent/pre-step"] || [];
+    const call = (i) => (i < chain.length ? chain[i]({ agent, messages, turn: 1, step: 1 }, () => call(i + 1)) : next());
+    return call(idx);
+  };
+
+  const runPostTool = async (exec, result, downstreamNext = async () => ({ kind: "accept" })) => {
+    const chain = listeners["tools/post-execute"] || [];
+    const call = (i) => (i < chain.length ? chain[i](exec, result, () => call(i + 1)) : downstreamNext());
+    return call(0);
+  };
+
+  const runTurnStopping = async () => {
+    for (const fn of listeners["agent/turn-stopping"] || []) await fn({ agent, turn: 1 });
+  };
+
+  return { agent, userMsg, sections, llmCalls, steered, emitInbox, assemblePrompt, runPreStep, runPostTool, runTurnStopping, runStream };
+}
+
+async function collectChunks(stream) {
+  const out = [];
+  for await (const c of stream) out.push(c);
+  return out;
+}
+
+test("dsh: prompt before assemble (interpolate: false), tool reminder, in-stream rewrite strips replayState", async () => {
+  const host = fakeDshHost({ rewrite_model: "fast/small-m" }, {
+    sessionId: "dsh-rewrite",
+    modelInfoFor: (c) => (c.model === "small-m" ? { reasoning: { efforts: [{ id: "minimal" }, { id: "high" }] }, defaultMaxTokens: 2048 } : {}),
+    adapterStream: async function* (req) {
+      if (req.purpose === "pure-language-rewrite") {
+        const lines = req.messages[0].content[0].text.split("\n").map((l) => l.replace(/^\d+\t/, ""));
+        yield { type: "text-delta", index: 0, text: JSON.stringify({ lines: lines.map(() => "오늘 일정을 정했고 까다롭습니다.") }) };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
+      yield { type: "block-start", index: 0, blockType: "reasoning" };
+      yield { type: "reasoning-delta", index: 0, text: "thinking in English is fine" };
+      yield { type: "block-end", index: 0, block: { type: "reasoning", text: "thinking in English is fine" } };
+      yield { type: "block-start", index: 1, blockType: "text" };
+      yield { type: "text-delta", index: 1, text: "오늘 schedule을 정했고 " };
+      yield { type: "text-delta", index: 1, text: "tricky합니다." };
+      yield { type: "block-end", index: 1, block: { type: "text", text: "오늘 schedule을 정했고 tricky합니다." } };
+      yield { type: "finish", reason: { kind: "stop" }, replayState: { response: { id: "r1" }, blocks: [{}, {}] } };
+    },
+  });
+
+  assert.equal(host.sections[0].interpolate, false);
+  host.emitInbox(host.userMsg("오늘 회의 내용 정리해줘", "m1"));
+  assert.match(host.assemblePrompt(), /한국어/);
+  await host.runPreStep([]);
+
+  // Tool output collection & post-execute reminder notice (preserving downstream contexts)
+  const postRes = await host.runPostTool(
+    { agent: host.agent, name: "bash", arguments: {} },
+    { isError: false, content: [{ type: "text", text: "fatal: access denied while reading tree" }] },
+    async () => ({ kind: "accept", additionalContexts: [{ id: "down", role: "user", content: [{ type: "text", text: "downstream" }], source: { kind: "other" } }] }),
+  );
+  assert.equal(postRes.additionalContexts.length, 2);
+  assert.equal(postRes.additionalContexts[0].source.kind, "pure-language");
+  assert.match(postRes.additionalContexts[0].content[0].text, /한국어/);
+  assert.equal(postRes.additionalContexts[1].id, "down");
+
+  // Streaming: reasoning arrives immediately, text block waits for rewrite, replayState stripped
+  const stream = host.runStream({ provider: "main", model: "big-m", sessionId: "dsh-rewrite", messages: [] });
+  const seen = [];
+  for await (const chunk of stream) seen.push(chunk);
+
+  const reasoningEnd = seen.findIndex((c) => c.type === "block-end" && c.block?.type === "reasoning");
+  const textStart = seen.findIndex((c) => c.type === "block-start" && c.blockType === "text");
+  assert.ok(reasoningEnd >= 0 && textStart > reasoningEnd);
+  assert.equal(seen.find((c) => c.type === "text-delta").text, "오늘 일정을 정했고 까다롭습니다.");
+  assert.equal(seen.find((c) => c.type === "block-end" && c.index === 1).block.text, "오늘 일정을 정했고 까다롭습니다.");
+  const finish = seen.find((c) => c.type === "finish");
+  assert.equal(finish.replayState, undefined);
+  assert.equal(host.llmCalls.find((r) => r.purpose === "pure-language-rewrite").provider, "fast");
+  assert.equal(host.llmCalls.find((r) => r.purpose === "pure-language-rewrite").reasoningEffort, "minimal");
+
+  // Clean final reply -> no turn-stopping steer
+  await host.runTurnStopping();
+  assert.equal(host.steered.length, 0);
+});
+
+test("dsh: preserves replayState on clean replies, skips auxiliary calls, handles interim tool calls", async () => {
+  const host = fakeDshHost({}, {
+    sessionId: "dsh-clean",
+    adapterStream: async function* (req) {
+      if (req.purpose === "session-title") {
+        yield { type: "text-delta", index: 0, text: "English Title Only" };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
+      if (req.stepTag === "interim") {
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "text-delta", index: 0, text: "Let me check the files before replying." };
+        yield { type: "block-end", index: 0, block: { type: "text", text: "Let me check the files before replying." } };
+        yield { type: "block-start", index: 1, blockType: "tool-call" };
+        yield { type: "tool-call-delta", index: 1, id: "c1", name: "bash", argumentsDelta: "{}" };
+        yield { type: "block-end", index: 1, block: { type: "tool-call", id: "c1", name: "bash", arguments: "{}" } };
+        yield { type: "finish", reason: { kind: "tool-calls" }, replayState: { response: { ok: true } } };
+        return;
+      }
+      if (req.quoteCase) {
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "text-delta", index: 0, text: "오류는 \"fatal: access denied while reading tree\" 입니다." };
+        yield { type: "block-end", index: 0, block: { type: "text", text: "오류는 \"fatal: access denied while reading tree\" 입니다." } };
+        yield { type: "finish", reason: { kind: "stop" }, replayState: { response: { quoted: true } } };
+        return;
+      }
+      yield { type: "block-start", index: 0, blockType: "text" };
+      yield { type: "text-delta", index: 0, text: "확인했습니다. 문제가 없습니다." };
+      yield { type: "block-end", index: 0, block: { type: "text", text: "확인했습니다. 문제가 없습니다." } };
+      yield { type: "finish", reason: { kind: "stop" }, replayState: { response: { clean: true } } };
+    },
+  });
+
+  host.emitInbox(host.userMsg("파일 확인해줘"));
+  await host.runPostTool(
+    { agent: host.agent, name: "bash", arguments: {} },
+    { isError: true, content: [{ type: "text", text: "fatal: access denied while reading tree" }] },
+  );
+  // Verbatim tool quote stays intact and preserves replayState
+  const quoteOut = await collectChunks(host.runStream({ provider: "p", model: "m", sessionId: "dsh-clean", quoteCase: true }));
+  assert.deepEqual(quoteOut.find((c) => c.type === "finish").replayState, { response: { quoted: true } });
+  // Auxiliary call passes through untouched
+  const titleOut = await collectChunks(host.runStream({ provider: "p", model: "m", purpose: "session-title", sessionId: "dsh-clean" }));
+  assert.equal(titleOut[0].text, "English Title Only");
+
+  // Clean final reply preserves replayState
+  const cleanOut = await collectChunks(host.runStream({ provider: "p", model: "m", sessionId: "dsh-clean" }));
+  assert.deepEqual(cleanOut.find((c) => c.type === "finish").replayState, { response: { clean: true } });
+
+  // Interim tool-call step with unrewritten leak does not trigger restatement after tool calls
+  await collectChunks(host.runStream({ provider: "p", model: "m", sessionId: "dsh-clean", stepTag: "interim" }));
+  await host.runTurnStopping();
+  assert.equal(host.steered.length, 0);
+});
+
+test("dsh: falls back from broken rewrite_model, steers on unfixable leak, supports delta-only & aborted", async () => {
+  const host = fakeDshHost({ rewrite_model: "bad/m" }, {
+    sessionId: "dsh-fallback",
+    adapterStream: async function* (req) {
+      if (req.purpose === "pure-language-rewrite") {
+        throw new Error(req.provider === "bad" ? "bad route" : "main rewrite failed");
+      }
+      if (req.abortCase) {
+        yield { type: "text-delta", index: 0, text: "partially tricky " };
+        yield { type: "finish", reason: { kind: "aborted", failure: { message: "cancelled", code: "ABORTED" } } };
+        return;
+      }
+      // Delta-only stream (no block-start / block-end)
+      yield { type: "text-delta", index: 0, text: "오늘 schedule은 legally tricky합니다." };
+      yield { type: "finish", reason: { kind: "stop" } };
+    },
+  });
+
+  host.emitInbox(host.userMsg("설정 알려줘"));
+  const chunks = await collectChunks(host.runStream({ provider: "main", model: "big", sessionId: "dsh-fallback" }));
+  assert.equal(chunks.find((c) => c.type === "text-delta").text, "오늘 일정은 legally tricky합니다.");
+  assert.ok(!chunks.some((c) => c.text?.includes("⚠")));
+  // Verify fallback tried bad/m first then main/big
+  assert.deepEqual(
+    host.llmCalls.filter((r) => r.purpose === "pure-language-rewrite").map((r) => `${r.provider}/${r.model}`),
+    ["bad/m", "main/big"],
+  );
+
+  await host.runTurnStopping();
+  assert.equal(host.steered.length, 1);
+  assert.equal(host.steered[0].source.kind, "pure-language");
+  assert.match(host.steered[0].content[0].text, /Restate only the sentences/);
+  // Second turn-stopping does not steer twice
+  await host.runTurnStopping();
+  assert.equal(host.steered.length, 1);
+
+  // Aborted delta-only stream flushes raw prefix and skips restatement
+  const abortChunks = await collectChunks(host.runStream({ provider: "main", model: "big", sessionId: "dsh-fallback", abortCase: true }));
+  assert.equal(abortChunks[0].text, "partially tricky ");
+  assert.equal(abortChunks[1].type, "finish");
+
+  // Already-aborted options.signal skips rewrite LLM and flushes raw text immediately
+  const callsBeforeAbort = host.llmCalls.filter((r) => r.purpose === "pure-language-rewrite").length;
+  const ac = new AbortController();
+  ac.abort();
+  const sigChunks = await collectChunks(host.runStream({ provider: "main", model: "big", sessionId: "dsh-fallback", signal: ac.signal }));
+  assert.equal(sigChunks.find((c) => c.type === "text-delta").text, "오늘 schedule은 legally tricky합니다.");
+  assert.equal(host.llmCalls.filter((r) => r.purpose === "pure-language-rewrite").length, callsBeforeAbort);
+});
+
+test("dsh: stream_buffer false yields live deltas and steers on turn-stopping", async () => {
+  const host = fakeDshHost({ stream_buffer: false }, {
+    sessionId: "dsh-unbuffered",
+    adapterStream: async function* () {
+      yield { type: "block-start", index: 0, blockType: "text" };
+      yield { type: "text-delta", index: 0, text: "오늘 " };
+      yield { type: "text-delta", index: 0, text: "tricky합니다." };
+      yield { type: "block-end", index: 0, block: { type: "text", text: "오늘 tricky합니다." } };
+      yield { type: "finish", reason: { kind: "stop" } };
+    },
+  });
+
+  host.emitInbox(host.userMsg("회의 결과 알려줘"));
+  const chunks = await collectChunks(host.runStream({ provider: "p", model: "m", sessionId: "dsh-unbuffered" }));
+  // Both raw deltas streamed immediately without coalescing/buffering
+  assert.deepEqual(chunks.filter((c) => c.type === "text-delta").map((c) => c.text), ["오늘 ", "tricky합니다."]);
+  await host.runTurnStopping();
+  assert.equal(host.steered.length, 1);
+  assert.match(host.steered[0].content[0].text, /tricky/);
 });

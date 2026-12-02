@@ -1,6 +1,6 @@
 {
   "name": "pure-language",
-  "version": "0.2.6",
+  "version": "0.3.0",
   "description": "Keeps every answer in the conversation's language: no stray foreign words or characters.",
   "license": "MIT",
   "type": "module",
@@ -8,6 +8,9 @@
     "pi-package",
     "omp-plugin",
     "openclaw-plugin",
+    "opencode-plugin",
+    "deepseek-harness",
+    "dsh-plugin",
     "language",
     "i18n"
   ],
@@ -25,6 +28,9 @@
     "js/settings.mjs",
     "js/pi-extension.mjs",
     "js/openclaw.mjs",
+    "js/opencode.mjs",
+    "js/dsh.mjs",
+    "cordis.patch.yml",
     "engine/data/tables.json",
     "engine/data/hanja_ko.json",
     "engine/data/ja_kanji.txt",
@@ -36,7 +42,17 @@
   ],
   "exports": {
     ".": "./js/engine.mjs",
-    "./engine": "./js/engine.mjs"
+    "./engine": "./js/engine.mjs",
+    "./server": "./js/opencode.mjs",
+    "./opencode": "./js/opencode.mjs",
+    "./dsh": "./js/dsh.mjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
   },
   "pi": {
     "extensions": [

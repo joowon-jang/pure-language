@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 export const DEFAULTS = {
   default_language: "en", // used when a message is too short to detect and no earlier turn exists
   rewrite: true,          // rewrite unfixable lines with a model before the answer is kept
-  rewrite_model: "",      // Pi / Oh My Pi: model for rewriting ("provider/id"); empty = current model
+  rewrite_model: "",      // Pi / Oh My Pi / DeepSeek Harness: model for rewriting ("provider/id"); empty = current model
                           // OpenClaw: model ref for api.runtime.llm.complete; empty = agent default
   timeout: 15,            // seconds for the rewrite call
   max_lines: 20,          // most lines per rewrite call
@@ -12,6 +12,8 @@ export const DEFAULTS = {
   stop_min_hits: 1,       // distinct leaked words before asking for a restatement (wrong-language reply always)
   local_fix: "fallback",  // "fallback": the model rewrites every leaking line, rules only when it cannot;
                           // "first": word tables and Hanja readings first (cheaper, can read awkwardly)
+  tool_reminder: true,    // OpenCode / DeepSeek Harness: append a one-line language rule after tool results
+  stream_buffer: true,    // DeepSeek Harness: buffer each text block in llm/stream so leaks are fixed before display
   mark: false,            // put ⚠ after a leak neither the model nor the rules could fix (default: leave as written)
   log: false,             // reserved; the JavaScript adapters do not write logs
 };
@@ -44,7 +46,7 @@ export function loadSettings(paths = [], inline = null) {
   if (typeof cfg.rewrite_model !== "string") cfg.rewrite_model = "";
   if (cfg.stop_action !== "rewrite" && cfg.stop_action !== "off") cfg.stop_action = "rewrite";
   if (cfg.local_fix !== "fallback" && cfg.local_fix !== "first") cfg.local_fix = "fallback";
-  for (const k of ["rewrite", "mark", "log"]) {
+  for (const k of ["rewrite", "tool_reminder", "stream_buffer", "mark", "log"]) {
     if (typeof cfg[k] !== "boolean") cfg[k] = DEFAULTS[k];
   }
   return cfg;

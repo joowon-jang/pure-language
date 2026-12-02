@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+New hosts: OpenCode (v2 server plugin via `js/opencode.mjs` and `exports["./server"]`) and DeepSeek Harness (`dsh` Cordis bundle via `js/dsh.mjs` + `cordis.patch.yml`). OpenCode v2 injects the guard via `session.hook("context")`, collects tool output and attaches reminders via `tool.hook("execute.after")`, and steers corrections on `experimental.idle` via `ctx.session.synthetic`. DeepSeek Harness registers `systemPrompt.section`, attaches reminders in `tools/post-execute`, cleans and rewrites `text` blocks in-stream via `llm/stream` (`ctx.llm.prepareCall`, with `stream_buffer: false` to stream raw deltas instead), and falls back to `agent/turn-stopping` (`agent.steer`). Both reuse `tool_reminder: true`.
+Hermes: added `config_schema`, `license`, and `homepage` to `plugin.yaml`; read runtime config via `ctx.get_config()` with thread locking, dynamically gate `tool_reminder` hooks, scope `_NOTE_CACHE` by allowed languages, keep `--- Attached Context ---` file paths verbatim-exempt, and clean up `inline_shell_exec` scanner false positives so `hermes plugins validate` passes with zero warnings.
+Core engines & adapters: handled CRLF line endings and CommonMark nested fences, same-script and `zh`→`ja` whole-answer detection, preserved CJK punctuation when allowed, Markdown link label and relative destination handling, double-backtick and CJK sentence splitting, gloss hit tracking, contractions and expanded Latin ranges, Oh My Pi streaming renderer safety (unclosed backticks, subagent isolation, reasoning model token budget and invalid-JSON fallback), Claude Code `Stop` `decision: "block"`, and OpenClaw session isolation and `stop_action: "off"`.
+
 ## 0.2.6
 
 File paths, URLs and Hermes `MEDIA:` lines are no longer changed. A Windows path such as `C:\Users\x\【KOREC専用】履歴書.xlsx` outside backticks had its Japanese characters and brackets rewritten (`[KOREC전용]이력서`), so the file link pointed at a file that does not exist. Paths (Windows drive, UNC, POSIX, `~/`, `./`), URLs and the rest of a `MEDIA:` line are masked before cleaning, keeping their length so the "Hangul within 40 characters" test reads the line as before, and a model rewrite that alters a path is rejected. Both engines; on 1,240 past answers nothing else changed.
