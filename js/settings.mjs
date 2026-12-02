@@ -12,6 +12,7 @@ export const DEFAULTS = {
   stop_min_hits: 1,       // distinct leaked words before asking for a restatement (wrong-language reply always)
   local_fix: "fallback",  // "fallback": the model rewrites every leaking line, rules only when it cannot;
                           // "first": word tables and Hanja readings first (cheaper, can read awkwardly)
+  mark: false,            // put ⚠ after a leak neither the model nor the rules could fix (default: leave as written)
   log: false,             // reserved; the JavaScript adapters do not write logs
 };
 
@@ -32,12 +33,19 @@ export function loadSettings(paths = [], inline = null) {
     }
   }
   merge(inline);
-  const int = (v, d) => (Number.isFinite(Number(v)) ? Math.trunc(Number(v)) : d);
+  const int = (v, d) =>
+    typeof v === "boolean" || v === null || v === "" || typeof v === "object" || !Number.isFinite(Number(v))
+      ? d
+      : Math.trunc(Number(v));
   cfg.timeout = Math.max(5, Math.min(25, int(cfg.timeout, DEFAULTS.timeout)));
   cfg.max_lines = Math.max(1, int(cfg.max_lines, DEFAULTS.max_lines));
   cfg.stop_min_hits = Math.max(1, int(cfg.stop_min_hits, DEFAULTS.stop_min_hits));
   if (typeof cfg.default_language !== "string" || !cfg.default_language) cfg.default_language = "en";
   if (typeof cfg.rewrite_model !== "string") cfg.rewrite_model = "";
+  if (cfg.stop_action !== "rewrite" && cfg.stop_action !== "off") cfg.stop_action = "rewrite";
   if (cfg.local_fix !== "fallback" && cfg.local_fix !== "first") cfg.local_fix = "fallback";
+  for (const k of ["rewrite", "mark", "log"]) {
+    if (typeof cfg[k] !== "boolean") cfg[k] = DEFAULTS[k];
+  }
   return cfg;
 }

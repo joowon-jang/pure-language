@@ -32,6 +32,7 @@ export default {
     // Direct provider call first; when the agent's model has no API key (for example a
     // Claude CLI login), fall back to an isolated run through the configured CLI runtime.
     let isolatedOnly = false;
+    const hookTimeoutSec = () => Math.min(cfg.timeout, 12);
     const complete = async (system, user, maxTokens, signal) => {
       const llm = api.runtime?.llm;
       if (!llm || typeof llm.complete !== "function") throw new Error("api.runtime.llm is not available");
@@ -59,7 +60,7 @@ export default {
         const res = await llm.complete({
           ...base,
           outputSchema: E.REWRITE_SCHEMA,
-          execution: { mode: "isolated-agent-runtime", timeoutMs: Math.max(3000, cfg.timeout * 1000 - 500) },
+          execution: { mode: "isolated-agent-runtime", timeoutMs: Math.max(3000, hookTimeoutSec() * 1000 - 500) },
         });
         if (!ok(res)) throw new Error("isolated completion failed");
         if (firstError && !isolatedOnly) {
@@ -72,7 +73,7 @@ export default {
       }
     };
     // host hooks stop after 15 s; leave room for the local work
-    const rewriter = () => (cfg.rewrite ? makeRewriter(complete, { ...cfg, timeout: Math.min(cfg.timeout, 12) }) : null);
+    const rewriter = () => (cfg.rewrite ? makeRewriter(complete, { ...cfg, timeout: hookTimeoutSec() }) : null);
 
     /** Cleaned text for an answer: from the finalize cache, else local fixes only. */
     function cachedOrLocal(turn, text) {
@@ -88,8 +89,8 @@ export default {
       const key = keyOf(ctx, event);
       const prev = turns.get(key);
       // the extra pass we asked for: same run, or our own instruction as the prompt
-      if (prev && ((ctx?.runId && prev.runId === ctx.runId) || String(event.prompt || "").includes("[pure-language]") ||
-          norm(msg).startsWith("[pure-language]"))) {
+      if (prev && ((ctx?.runId && prev.runId === ctx.runId) ||
+          (prev.asked && (norm(msg).startsWith("[pure-language]") || norm(event.prompt).startsWith("[pure-language]"))))) {
         debug("before_prompt_build", key, "extra pass, language kept:", prev.target);
         return prev.skip ? undefined : { appendContext: E.guardFor(prev.target, prev.allowed, true) };
       }
@@ -143,7 +144,7 @@ export default {
       if (!m || m.role !== "assistant") return;
       const turn = turns.get(keyOf(ctx, event));
       if (!turn || turn.skip) return;
-      if (cfg.local_fix !== "first" && !turn.asked) return;
+      if (cfg.local_fix !== "first" && cfg.stop_action !== "off" && !turn.asked) return;
       let changed = false;
       let content;
       if (typeof m.content === "string") {
@@ -163,7 +164,7 @@ export default {
     });
 
     async function cleanOutgoing(text, key) {
-      const turn = turns.get(key) || [...turns.turns.values()].pop();
+      const turn = turns.get(key) || (key === "default" && turns.turns.size === 1 ? [...turns.turns.values()][0] : null);
       if (!turn || turn.skip || !text) return text;
       const hit = turn.fixed?.get(norm(text));
       if (hit !== undefined) return hit;

@@ -56,6 +56,9 @@
           "fallback",
           "first"
         ]
+      },
+      "mark": {
+        "type": "boolean"
       }
     }
   }

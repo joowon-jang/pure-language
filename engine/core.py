@@ -53,6 +53,7 @@ _WORD_RE = re.compile("|".join(re.escape(k) for k in sorted(_WORDS, key=len, rev
 
 # a period ends the word only at a sentence end ("legally."), not in "file.txt"
 _LATIN_RE = re.compile(r"(?<![A-Za-z0-9_./\\:@#%=&?+~-])([A-Za-z]{2,})(?![A-Za-z0-9_/\\:@#%=&?+~-]|\.[A-Za-z0-9_])")
+_LATIN_CONTRACTION_RE = re.compile(r"(?<![A-Za-z0-9_./\\:@#%=&?+~'-])([A-Za-z]{2,}(?:'[A-Za-z]+)?)(?![A-Za-z0-9_/\\:@#%=&?+~'-]|\.[A-Za-z0-9_])")
 _HANGUL_CH = re.compile("[\uAC00-\uD7A3]")
 _LATIN_ALLOW = {
     "git", "npm", "npx", "pnpm", "yarn", "pip", "uv", "python", "node", "deno", "bun",
@@ -79,13 +80,71 @@ _PAIR = {"이": ("이", "가"), "가": ("이", "가"), "은": ("은", "는"), "�
          "으로": ("으로", "로"), "로": ("으로", "로"), "이랑": ("이랑", "랑"), "랑": ("이랑", "랑")}
 _VERBAL_RE = re.compile(r"^(는데|는지|는다|는|고|면|지만|니까|다|서|도록|려|며|겠|었|았|자|게|기)")
 
-_CODE_RE = re.compile(
-    r"(^[ \t]*(?:```|~~~)[^\n]*\n.*?^[ \t]*(?:```|~~~)[ \t]*$"
+_INLINE_CODE = re.compile(r"``(?:[^`\n]|`(?!\x60)){1,200}``|`[^`\n]+`")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
+_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
+_INDENT_CODE_RE = re.compile(r"^(?: {4}|\t)(?![ \t]*(?:[-*+>][ \t]|\d+[.)][ \t]))")
+_BLOCK_CODE_RE = re.compile(
+    r"(^[ \t]*(?:```|~~~)[^\r\n]*\r?\n.*?^[ \t]*(?:```|~~~)[ \t]*\r?$"
     r"|^[ \t]*(?:```|~~~).*\Z"
-    r"|(?:^(?: {4}|\t)[^\n]*\n?)+"
-    r"|`[^`\n]+`)",
+    r"|(?:^(?: {4}|\t)(?![ \t]*(?:[-*+>][ \t]|\d+[.)][ \t]))[^\n]*\n?)+)",
     re.S | re.M,
 )
+_CODE_RE = re.compile(
+    r"(^[ \t]*(?:```|~~~)[^\r\n]*\r?\n.*?^[ \t]*(?:```|~~~)[ \t]*\r?$"
+    r"|^[ \t]*(?:```|~~~).*\Z"
+    r"|(?:^(?: {4}|\t)(?![ \t]*(?:[-*+>][ \t]|\d+[.)][ \t]))[^\n]*\n?)+"
+    r"|``(?:[^`\n]|`(?!\x60)){1,200}``|`[^`\n]+`)",
+    re.S | re.M,
+)
+
+
+def _split_code_blocks(text):
+    """Split markdown ``text`` into alternating ``[prose, code, prose, ...]`` chunks.
+
+    Honors CommonMark fence characters and lengths (``~~~`` may contain `` ``` ``,
+    and four backticks may contain three) as well as CRLF line endings."""
+    if not text:
+        return [""]
+    parts = [""]
+    fence = None
+    in_indent = False
+    for raw in re.findall(r"[^\n]*\n|[^\n]+", text):
+        line = raw[:-1] if raw.endswith("\n") else raw
+        if line.endswith("\r"):
+            line = line[:-1]
+        if fence is not None:
+            parts[-1] += raw
+            m = _FENCE_CLOSE_RE.match(line)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
+                fence = None
+                parts.append("")
+            continue
+        m = _FENCE_OPEN_RE.match(line)
+        if m and (m.group(1)[0] == "~" or "`" not in m.group(2)):
+            if in_indent:
+                parts[-1] += raw
+                in_indent = False
+            else:
+                parts.append(raw)
+            fence = (m.group(1)[0], len(m.group(1)))
+        elif _INDENT_CODE_RE.match(line):
+            if in_indent:
+                parts[-1] += raw
+            else:
+                parts.append(raw)
+                in_indent = True
+        else:
+            if in_indent:
+                in_indent = False
+                parts.append(raw)
+            else:
+                parts[-1] += raw
+    return parts
+
+
+def _strip_code(text):
+    return _INLINE_CODE.sub(" ", " ".join(_split_code_blocks(text or "")[::2]))
 # Pasted terminal / log material: prompts, continuation marks, ANSI colour codes,
 # stack traces, timestamps. Such lines are not anyone's prose in any language.
 _TERM_PROMPT_RE = re.compile(
@@ -304,7 +363,12 @@ _FULL_CMD = [
 ]
 # partial foreign content: allow the language, keep the answer language
 _PART_CMD = [
-    re.compile(r"(?P<l>" + _ALIAS_ALT + r")\s*(?:으로|로)?\s*[^\n]{0,15}?(?:작성|써|쓰|번역|초안|만들|보내|준비|표현|예시|문구|메일|원문|그대로)", re.I),
+    re.compile(
+        r"(?P<l>" + _ALIAS_ALT + r")\s*(?:으로|로)?\s*[^\n]{0,15}?"
+        r"(?:작성|써|쓰|번역|초안|만들|보내|준비"
+        r"|(?:표현|예시|문구|메일|원문|그대로)[^\n]{0,12}?(?:알려|보여|써|쓰|작성|만들|넣어|포함|같이|함께|붙여|적어|줘|주세|부탁|추천|제시))",
+        re.I,
+    ),
     re.compile(r"(?:translate|draft|write|compose|phrase)[^\n]{0,40}?(?:in|into)\s+(?P<l>" + _ALIAS_ALT + r")", re.I),
     re.compile(r"(?P<l>" + _ALIAS_ALT + r")\s*(?:に翻訳|で書いて|の文面|に訳)", re.I),
     re.compile(r"(?:翻译成|翻譯成|译成|写成)\s*(?P<l>" + _ALIAS_ALT + r")", re.I),
@@ -312,7 +376,7 @@ _PART_CMD = [
 _ALLOW_ALL_RE = re.compile(r"외국어 허용|allow foreign", re.I)
 
 def _strip_noise(msg):
-    msg = strip_technical(_CODE_RE.sub(" ", msg))
+    msg = strip_technical(_strip_code(msg))
     msg = re.sub(r"https?://\S+|\S+[\\/]\S+", " ", msg)
     return "\n".join(l for l in msg.splitlines() if not l.lstrip().startswith(">"))
 
@@ -322,7 +386,7 @@ def _script_counts(text):
         "ko": len(re.findall("[\uAC00-\uD7A3]", text)),
         "ja": len(re.findall("[\u3040-\u30FF]", text)),
         "han": len("".join(_HAN_RUN.findall(text))),
-        "latin": len(re.findall(r"[A-Za-zÀ-ÿĀ-ž]", text)),
+        "latin": len(re.findall(r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]", text)),
         "vi": len(re.findall("[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]", text, re.I)),
     }
     for s, rx in _SCRIPT_RE.items():
@@ -330,32 +394,43 @@ def _script_counts(text):
     return c
 
 
-def _latin_lang(text):
-    words = re.findall(r"[a-zà-ÿā-ž']+", text.lower())
+def _latin_scores(text):
+    words = re.findall(r"[a-z\u00E0-\u00FF\u0100-\u024F\u1E00-\u1EFF']+", text.lower())
     if not words:
-        return "en"
+        return {}
     ws = set(words)
     scores = {l: len(ws & st) for l, st in _STOP.items() if _LANG_SCRIPT[l] == "latin"}
     if len(re.findall("[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]", text, re.I)) >= 2:
         scores["vi"] = scores.get("vi", 0) + 3
+    return scores
+
+
+def _latin_lang(text):
+    scores = _latin_scores(text)
+    if not scores:
+        return "en"
     best = max(scores, key=scores.get)
     return best if scores[best] else "en"
 
 
-def _cyrillic_lang(text):
+def _cyrillic_info(text):
     t = text.lower()
     if re.search("[іїєґ]", t):
-        return "uk"
+        return "uk", True, {}
     if re.search("[әғқңөұүһі]", t):
-        return "kk"
+        return "kk", True, {}
     if re.search("[өү]", t):
-        return "mn"
+        return "mn", True, {}
     if re.search("[ђћџљњј]", t):
-        return "sr"
+        return "sr", True, {}
     ws = set(re.findall(r"[\u0400-\u04FF]+", t))
     scores = {l: len(ws & _STOP[l]) for l in ("ru", "bg", "uk", "sr")}
     best = max(scores, key=scores.get)
-    return best if scores[best] else "ru"
+    return (best if scores[best] else "ru"), False, scores
+
+
+def _cyrillic_lang(text):
+    return _cyrillic_info(text)[0]
 
 
 def _arabic_lang(text):
@@ -416,9 +491,12 @@ _KO_REQUEST_AFTER_RE = re.compile(
     r"(?:해|하세요|하십시오|하시오|하라|해라|하자|합시다|할\s*것|하도록|해야|하면|하기\s*바|하길|"
     r"줘|주세요|주십시오|주시|주라|부탁|바랍|바래|요청|[.!]?\s*$)")
 _ASK_WHY_RE = re.compile(r"\b(?:why|did you|didn't you|have you|were you)\b|왜|어째서|なぜ|どうして|为什么|為什麼", re.I)
+_PART_NEG_KO = re.compile(r"(?:지\s*말|지\s*마|지\s*않|(?<![\uAC00-\uD7A3])안\s*(?:써|쓰|해)|생략|제외|(?<![\uAC00-\uD7A3])빼[줘고서면]|없애|금지|(?<![\uAC00-\uD7A3])말고|섞여|섞이|끼어|들어갔|나왔|나와|나오)")
+_PART_PAST_RE = re.compile(r"\s*(?:했|하였|되었|하지\s*않|안\s*했)")
+_PART_NEG_EN = re.compile(r"\b(?:don't|do not|never|avoid|without|stop|not)\s+$", re.I)
 
 
-def _find_cmd(patterns, msg, commands_only=False):
+def _find_cmd(patterns, msg, commands_only=False, partial=False):
     found = []
     msg = msg or ""
     for pat in patterns:
@@ -426,14 +504,23 @@ def _find_cmd(patterns, msg, commands_only=False):
             lang = _ALIAS_TO_LANG.get(m.group("l").lower())
             if not lang:
                 continue
-            if commands_only:
+            if commands_only or partial:
                 a = msg.rfind("\n", 0, m.start()) + 1
                 b = msg.find("\n", m.end())
-                line = msg[a: b if b >= 0 else len(msg)]
-                if _PAST_AFTER_RE.match(msg, m.end()) or _ASK_WHY_RE.search(line):
+                if b < 0:
+                    b = len(msg)
+                line = msg[a:b]
+                if _ASK_WHY_RE.search(line):
                     continue
-                if pat is patterns[0] and not _KO_REQUEST_AFTER_RE.match(msg, m.end()):
+                if commands_only and (_PAST_AFTER_RE.match(msg, m.end()) or (pat is patterns[0] and not _KO_REQUEST_AFTER_RE.match(msg, m.end()))):
                     continue   # "영어로 대답하고", "영어로 답하는": a description, not a request
+                if partial:
+                    if _PART_PAST_RE.match(msg, m.end()):
+                        continue
+                    if pat is patterns[0] and _PART_NEG_KO.search(msg[m.start():min(b, m.end() + 20)]):
+                        continue
+                    if pat is patterns[1] and _PART_NEG_EN.search(msg[max(a, m.start() - 20):m.start()]):
+                        continue
             found.append((m.start(), lang))
     return [l for _, l in sorted(found)]
 
@@ -447,15 +534,15 @@ def _guard_prefixes():
 # A notice may span lines (the skill list), so it may run up to 40 lines; each line is
 # scanned with [^\n] only, which keeps the match linear (no backtracking across lines).
 _HOST_NOTE_RE = re.compile(r"^[ \t]*\[(?:System|SYSTEM|IMPORTANT|Note|NOTE|Context|CONTEXT)\b"
-                           r"(?:[^\n]*\n){0,40}?[^\n]*\][ \t]*$", re.M)
+                           r"(?:[^\n]*\n){0,40}?[^\r\n]*\][ \t]*\r?$", re.M)
 _HOST_TURN_RE = re.compile(r"\s*\[(?:System|SYSTEM|IMPORTANT)\s*:")
 # one-line wrapper tags ("[OUT-OF-BAND USER MESSAGE — ...]", "[/OUT-OF-BAND USER MESSAGE]")
 # Words and separators never overlap and the tail is capped, so matching stays linear.
-_HOST_TAG_RE = re.compile(r"^[ \t]*\[/?[A-Z][A-Z0-9]*(?:[ _-][A-Z0-9]+)+\b[^\]\n]{0,200}\][ \t]*$", re.M)
+_HOST_TAG_RE = re.compile(r"^[ \t]*\[/?[A-Z][A-Z0-9]*(?:[ _-][A-Z0-9]+)+\b[^\]\r\n]{0,200}\][ \t]*\r?$", re.M)
 # Hermes appends attached files and their warnings below the typed text
 # (agent/context_references.py): "--- Attached Context ---" up to the end of the message.
 # Those notes are English and come last, so they decided the language instead of the user.
-_HOST_FOOTER_RE = re.compile(r"^--- (?:Context Warnings|Attached Context) ---[ \t]*$", re.M)
+_HOST_FOOTER_RE = re.compile(r"^--- (?:Context Warnings|Attached Context) ---[ \t]*\r?$", re.M)
 
 
 def strip_host_notes(msg):
@@ -516,11 +603,16 @@ _ALLOW_NOTE = {
 
 
 
+def _user_prose(msg):
+    """The user's own prose without host notices, code, paths, or quoted lines."""
+    return _strip_noise(strip_host_notes(msg))
+
+
 def requested_languages(msg):
     """Languages the user explicitly asked to appear (draft in Japanese, translate into
     French). Only these are announced in the guard; languages of pasted material are
     tolerated as quotes but never advertised, or the model takes them as permission."""
-    return set(_find_cmd(_PART_CMD, msg or ""))
+    return set(_find_cmd(_PART_CMD, _user_prose(msg), partial=True))
 
 
 def guard_for(target, allowed, full=False):
@@ -543,7 +635,7 @@ def guard_for(target, allowed, full=False):
 
 
 # private-use placeholder put after a leak that stays unfixed; clean() turns it into ⚠ or drops it
-_MK = "\uE0A0"
+_MK = "\uE000"
 
 
 # ------------------------------------------------- non-Korean target scanning
@@ -578,7 +670,7 @@ def _scan_foreign(line, target, allowed, exempt, user_text, res, final, scripts_
                     spans.append((m.start(), m.end()))
         elif target != "en" and "en" not in allowed and _LANG_SCRIPT.get(target) == "latin":
             bad = _EN_DISTINCT - _STOP.get(target, set()) - _EN_COLLIDE.get(target, set())
-            for m in _LATIN_RE.finditer(line):
+            for m in _LATIN_CONTRACTION_RE.finditer(line):
                 w = m.group(1); low = w.lower()
                 if low in bad and low not in exempt and (w.islower() or w[1:].islower()):
                     spans.append((m.start(), m.end()))
@@ -669,10 +761,11 @@ class _Line:
         self.text, self.hits, self.unresolved = "", [], False
 
 
-def _clean_cjk(seg, user_cjk, res, final):
-    for src, dst in _PUNCT_MAP.items():
-        if src in seg:
-            seg = seg.replace(src, dst)
+def _clean_cjk(seg, user_cjk, res, final, convert_punct=True):
+    if convert_punct:
+        for src, dst in _PUNCT_MAP.items():
+            if src in seg:
+                seg = seg.replace(src, dst)
     if not _CJK_RE.search(seg):
         return seg
     out, pos = [], 0
@@ -751,21 +844,26 @@ _PROSE_SUFFIX = re.compile(r"(?:ly|tion|sion|ment|ness|ive|ful|ous|able|ible|ity
 
 def _clean_latin(seg, exempt, res, final, glued_only=False):
     phrases = [] if glued_only else _english_phrases(seg, exempt)
+    phrase_spans = []
     if phrases:
         for m in phrases:
             res.hits.append(("en-phrase-" + ("mark" if final else "rewrite"), m.group(0),
                              seg[max(0, m.start() - 20): m.end() + 20]))
         if not final:
             res.unresolved = True
+            phrase_spans = [(m.start(), m.end()) for m in phrases]
         else:
             out, pos = [], 0
-            for m in phrases:
+            for k, m in enumerate(phrases):
                 out.append(seg[pos:m.end()]); out.append(_MK); pos = m.end()
+                phrase_spans.append((m.start() + k, m.end() + k))
             out.append(seg[pos:])
             seg = "".join(out)
     out, pos = [], 0
     for m in _LATIN_RE.finditer(seg):
         if m.start() < pos:
+            continue
+        if any(pa <= m.start() and m.end() <= pb for pa, pb in phrase_spans):
             continue
         word = m.group(1)
         low = word.lower()
@@ -817,8 +915,27 @@ def _clean_latin(seg, exempt, res, final, glued_only=False):
 
 
 _TARGET_CHARS = {"hangul": "\uAC00-\uD7A3", "ja": "\u3040-\u30FF\u4E00-\u9FFF", "han": "\u4E00-\u9FFF",
-                 "latin": "A-Za-z\u00C0-\u024F"}
+                 "latin": "A-Za-z\u00C0-\u024F\u1E00-\u1EFF"}
 _TECH_CH = re.compile(r"[\\/:._=<>|*\[\]{}()'\"$#@-]")
+_TRIM_CH = " \t\r,.;!?()\"'“”‘’「」"
+_QUOTED_RE = re.compile(r'"([^"\n]+)"|(?<![A-Za-z])\'([^\'\n]+)\'|“([^”\n]+)”|‘([^’\n]+)’|「([^」\n]+)」')
+_VERBATIM_SEP_RE = re.compile(r"(?:^(?:[-*+>]|\d+[.)])\s+|,\s+|\(\s*|:\s+)")
+
+
+def _trim_span(line, a, b):
+    while a < b and line[a] in _TRIM_CH:
+        a += 1
+    while b > a and line[b - 1] in _TRIM_CH:
+        b -= 1
+    return a, b
+
+
+def _is_verbatim_quote(piece, context):
+    if not piece or piece not in context:
+        return False
+    cjk = bool(_CJK_RE.search(piece) or _HANGUL_RUN.search(piece))
+    return (len(piece.split()) >= 3 or len(piece) >= 16 or (cjk and len(piece) >= 10)
+            or bool(_TECH_CH.search(piece) and len(piece) >= 6))
 
 
 def _verbatim_spans(line, target, context):
@@ -836,29 +953,46 @@ def _verbatim_spans(line, target, context):
     if not chars:
         return []
     spans = []
-    for m in re.finditer("[^%s\\n]+" % chars, line):
-        a, b = m.start(), m.end()
-        while a < b and line[a] in " \t,.;!?()\"'“”‘’「」": a += 1
-        while b > a and line[b - 1] in " \t,.;!?()\"'“”‘’「」": b -= 1
-        piece = line[a:b]
-        if not piece or piece not in context:
-            continue
-        cjk = bool(_CJK_RE.search(piece) or _HANGUL_RUN.search(piece))
-        if (len(piece.split()) >= 3 or len(piece) >= 16 or (cjk and len(piece) >= 10)
-                or (_TECH_CH.search(piece) and len(piece) >= 6)):
+    for m in re.finditer("[^%s`\n]+" % chars, line):
+        ms, me = m.start(), m.end()
+        a, b = _trim_span(line, ms, me)
+        if _is_verbatim_quote(line[a:b], context):
             spans.append((a, b))
+            continue
+        found = False
+        for q in _QUOTED_RE.finditer(line[ms:me]):
+            qa, qb = _trim_span(line, ms + q.start() + 1, ms + q.end() - 1)
+            if _is_verbatim_quote(line[qa:qb], context):
+                spans.append((qa, qb))
+                found = True
+        if found:
+            continue
+        for seg_m in re.finditer(r"[^|—–\n]+", line[a:b]):
+            sa, sb = _trim_span(line, a + seg_m.start(), a + seg_m.end())
+            if _is_verbatim_quote(line[sa:sb], context):
+                spans.append((sa, sb))
+                continue
+            for k, sep in enumerate(_VERBATIM_SEP_RE.finditer(line[sa:sb])):
+                if k >= 12:
+                    break
+                ta, tb = _trim_span(line, sa + sep.end(), sb)
+                if _is_verbatim_quote(line[ta:tb], context):
+                    spans.append((ta, tb))
+                    break
     return spans
 
 
 # File paths, URLs and Hermes ``MEDIA:`` lines name real files: one changed character
 # (専用 -> 전용, 【 -> [) points the link at a file that does not exist.
 _PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])MEDIA:[^\n]*"
+    r"(?<![A-Za-z0-9_])MEDIA:[^\r\n]*"
     r"|(?<![A-Za-z0-9_])(?:https?|file)://[^\s<>`\"']+"
     r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s<>`\"'|*?]*"
     r"|(?<![A-Za-z0-9_\\/])(?:\\\\|~[\\/]|\.\.?[\\/])[^\s<>`\"'|*?]*"
     r"|(?<![A-Za-z0-9_\uAC00-\uD7A3/\\:.])/(?:[^\s/<>`\"']+/)+[^\s<>`\"']*")
 _PATH_TAIL = ".,;:!?"
+_URL_PARTICLE_RE = re.compile(r"(?<=[A-Za-z0-9_-])(?:에서|으로|로|을|를|은|는|이|가|의|에|와|과|도|만)$")
+_MD_LINK_RE = re.compile(r"\[[^\]\n]+\]\(([^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)")
 
 
 def path_spans(line):
@@ -871,8 +1005,21 @@ def path_spans(line):
             while b > a and (line[b - 1] in _PATH_TAIL or
                              (line[b - 1] == ")" and line.count("(", a, b) < line.count(")", a, b))):
                 b -= 1
+            if line.startswith(("http://", "https://", "file://"), a):
+                m_ko = _URL_PARTICLE_RE.search(line[a:b])
+                if m_ko:
+                    b -= len(m_ko.group(0))
         if b - a >= 3:
             out.append((a, b))
+    return out
+
+
+def _md_link_dests(line):
+    """(start, end) of relative or absolute Markdown link destinations in ``line``."""
+    out = []
+    for m in _MD_LINK_RE.finditer(line):
+        if re.search(r"[/\\.#:]", m.group(1)):
+            out.append((m.start(1), m.end(1)))
     return out
 
 
@@ -888,14 +1035,17 @@ def _merge_spans(spans):
 
 def _clean_line(line, exempt, user_cjk, final=False, target="ko", allowed=frozenset(), user_text="",
                 context=""):
+    codes = [(m.start(), m.end()) for m in _INLINE_CODE.finditer(line)]
     paths = path_spans(line)
-    spans = _merge_spans(_verbatim_spans(line, target, context) + paths)
+    links = _md_link_dests(line)
+    spans = _merge_spans(codes + _verbatim_spans(line, target, context) + paths + links)
     if not spans:
         return _clean_line_raw(line, exempt, user_cjk, final, target, allowed, user_text)
     keep, masked, pos = [], [], 0
     for k, (a, b) in enumerate(spans):
-        # a path keeps its length, so "is there Hangul within 40 characters" reads the line as before
-        ph = chr(0xE000 + k) * ((b - a) if any(a <= p < b for p, _ in paths) else 1)
+        # paths, links and inline code keep their length, so the Hangul-distance check reads the line as before
+        keep_len = any(p < b and q > a for p, q in (*paths, *links, *codes))
+        ph = chr(0xE100 + k) * ((b - a) if keep_len else 1)
         masked.append(line[pos:a]); masked.append(ph); keep.append((ph, line[a:b])); pos = b
     masked.append(line[pos:])
     res = _clean_line_raw("".join(masked), exempt, user_cjk, final, target, allowed, user_text)
@@ -907,11 +1057,14 @@ def _clean_line(line, exempt, user_cjk, final=False, target="ko", allowed=frozen
 _GLOSS_RE = re.compile("([\u3040-\u30FF\u3400-\u9FFF\uF900-\uFAFF]+)\\(([\uAC00-\uD7A3][\uAC00-\uD7A3 ·]*)\\)")
 
 
-def _fix_gloss(line, quote_ok):
+def _fix_gloss(line, quote_ok, res=None):
     """``内定(내정)``: the Korean gloss is already there. Keep it as the word and the
     original only as a quote when quoting is allowed: 내정(`内定`), else 내정."""
-    return _GLOSS_RE.sub((lambda m: "%s(`%s`)" % (m.group(2), m.group(1))) if quote_ok
-                         else (lambda m: m.group(2)), line)
+    def repl(m):
+        if res is not None:
+            res.hits.append(("cjk-gloss", m.group(1), line[max(0, m.start() - 20): m.end() + 20]))
+        return "%s(`%s`)" % (m.group(2), m.group(1)) if quote_ok else m.group(2)
+    return _GLOSS_RE.sub(repl, line)
 
 
 def _glued(text, m):
@@ -940,7 +1093,7 @@ def _clean_line_raw(line, exempt, user_cjk, final=False, target="ko", allowed=fr
     if target != "ko":
         res.text = _scan_foreign(line, target, allowed, exempt, user_text, res, final)
         return res
-    t = _fix_gloss(line, quote_ok=bool({"ja", "zh"} & allowed))
+    t = _fix_gloss(line, quote_ok=bool({"ja", "zh"} & allowed), res=res)
     if not ({"ja", "zh"} & allowed):
         t = _clean_cjk(t, user_cjk, res, final)
     else:
@@ -949,7 +1102,7 @@ def _clean_line_raw(line, exempt, user_cjk, final=False, target="ko", allowed=fr
         # Japanese is allowed (취소理由是) is still a leak.
         t = _masked(t, _CJK_RE, lambda m: _glued(t, m) or ("zh" not in allowed and
                                                             any(c in _ZH_FUNC for c in m.group(0))),
-                    lambda x: _clean_cjk(x, user_cjk, res, final))
+                    lambda x: _clean_cjk(x, user_cjk, res, final, convert_punct=False))
     t = _clean_latin(t, exempt, res, final, glued_only="en" in allowed)
     if not res.unresolved or final:
         t = _scan_foreign(t, target, allowed, exempt, user_text, res, final, scripts_only=True)
@@ -994,7 +1147,6 @@ def parse_rewrite(parsed, n):
     return got if len(got) == n else None
 
 
-_INLINE_KEEP = re.compile(r"`[^`\n]+`|https?://\S+|\[[^\]]*\]\([^)]*\)")
 _PREFIX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)]|#{1,6}|>|\|)?\s*")
 
 
@@ -1009,26 +1161,31 @@ def _structure_ok(orig, new):
         return False
     if orig.count("|") != new.count("|"):
         return False
-    if any(tok not in new for tok in _INLINE_KEEP.findall(orig)):
+    if any(tok not in new for tok in _INLINE_CODE.findall(orig)):
         return False
     if any(orig[a:b] not in new for a, b in path_spans(orig)):
+        return False
+    if any(("](%s)" % orig[a:b]) not in new for a, b in _md_link_dests(orig)):
         return False
     return len(new) <= max(40, len(orig) * 3)
 
 
-_FENCE = re.compile(r"^[ \t]*(```|~~~)")
-_INLINE_CODE = re.compile(r"`[^`\n]+`")
-
-
 def _prose_indexes(lines):
     """Indexes of lines outside fenced code blocks that are not terminal / log lines."""
-    out, fenced = [], False
-    tech = technical_lines(lines)
-    for i, line in enumerate(lines):
-        if _FENCE.match(line):
-            fenced = not fenced
+    stripped = [l[:-1] if l.endswith("\r") else l for l in lines]
+    out, fence = [], None
+    tech = technical_lines(stripped)
+    for i, line in enumerate(stripped):
+        if fence is not None:
+            m = _FENCE_CLOSE_RE.match(line)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
+                fence = None
             continue
-        if not fenced and i not in tech:
+        m = _FENCE_OPEN_RE.match(line)
+        if m and (m.group(1)[0] == "~" or "`" not in m.group(2)):
+            fence = (m.group(1)[0], len(m.group(1)))
+            continue
+        if i not in tech:
             out.append(i)
     return out
 
@@ -1048,10 +1205,10 @@ def _letters(text):
 
 def wrong_language(text, target, allowed=frozenset(), min_letters=40):
     """The language a whole answer is written in when it is not the target (an
-    English answer to a Korean conversation), else None. Code, URLs, paths and
-    terminal output are ignored."""
+    English answer to a Korean conversation, French vs English, Chinese vs Japanese),
+    else None. Code, URLs, paths and terminal output are ignored."""
     lines = (text or "").split("\n")
-    prose = "\n".join(_INLINE_CODE.sub(" ", lines[i]) for i in _prose_indexes(lines))
+    prose = "\n".join(_INLINE_CODE.sub(" ", lines[i][:-1] if lines[i].endswith("\r") else lines[i]) for i in _prose_indexes(lines))
     prose = re.sub(r"https?://\S+|\S+[\\/]\S+", " ", prose)
     letters = _letters(prose)
     if len(letters) < min_letters:
@@ -1059,56 +1216,105 @@ def wrong_language(text, target, allowed=frozenset(), min_letters=40):
     lang = detect_language(prose)
     if not lang or lang == target or lang in allowed:
         return None
-    chars = _target_chars(target)
-    if not chars:
-        return None
-    own = len(re.findall("[%s]" % chars, prose))
-    if own * 100 >= len(letters) * 15:          # mostly mixed, not wholly foreign
-        return None
-    return lang
+    s_lang = _LANG_SCRIPT.get(lang, "latin")
+    s_target = _LANG_SCRIPT.get(target, "latin")
+    need = 2 if min_letters < 30 else 3
+    if target == "ja" and lang == "zh":
+        return None if len(_KANA_RE.findall(prose)) * 100 >= len(letters) * 5 else "zh"
+    if s_lang != s_target:
+        chars = _target_chars(target)
+        if not chars:
+            return None
+        own = len(re.findall("[%s]" % chars, prose))
+        if own * 100 >= len(letters) * 15:          # mostly mixed, not wholly foreign
+            return None
+        return lang
+    if s_target == "latin":
+        scores = _latin_scores(prose)
+        return lang if scores.get(lang, 0) >= need and scores.get(lang, 0) >= scores.get(target, 0) * 2 + 1 else None
+    if s_target == "cyrillic":
+        _, distinct, scores = _cyrillic_info(prose)
+        if distinct:
+            return lang
+        return lang if scores.get(lang, 0) >= need and scores.get(lang, 0) >= scores.get(target, 0) * 2 + 1 else None
+    if s_target in ("arabic", "devanagari"):
+        if lang not in ("ar", "hi"):
+            return lang
+        return lang if len(letters) >= max(60, min_letters) else None
+    return None
 
 
 def _whole_rewrite(text, target, allowed, user_text, rewriter, lang, hits, limit=80):
     lines = text.split("\n")
     chars = _target_chars(target)
+    same_script = (_LANG_SCRIPT.get(lang) == _LANG_SCRIPT.get(target)) or (target == "ja" and lang == "zh")
     idxs = []
     for i in _prose_indexes(lines):
-        body = _INLINE_CODE.sub(" ", lines[i])
-        if len([c for c in _letters(body) if not re.match("[%s]" % chars, c)]) >= 3:
+        raw_line = lines[i][:-1] if lines[i].endswith("\r") else lines[i]
+        body = _INLINE_CODE.sub(" ", raw_line)
+        lets = _letters(body)
+        if not same_script:
+            if len([c for c in lets if not re.match("[%s]" % chars, c)]) >= 3:
+                idxs.append(i)
+        elif target == "ja" and lang == "zh":
+            if len(lets) >= 3 and len(_KANA_RE.findall(body)) * 10 < len(lets):
+                idxs.append(i)
+        elif len(lets) >= 3:
             idxs.append(i)
     if not idxs:
         return text
-    hits.append(("whole-%s" % ("rewrite" if rewriter else "mark"), lang, lines[idxs[0]].strip()[:60]))
+    first_orig = lines[idxs[0]][:-1] if lines[idxs[0]].endswith("\r") else lines[idxs[0]]
+    hits.append(("whole-%s" % ("rewrite" if rewriter else "mark"), lang, first_orig.strip()[:60]))
     if rewriter is None:
         return text
     idxs = idxs[:limit]
+    orig_bodies = [lines[i][:-1] if lines[i].endswith("\r") else lines[i] for i in idxs]
     try:
-        got = rewriter([lines[i] for i in idxs], target, allowed, user_text) or []
+        got = rewriter(orig_bodies, target, allowed, user_text) or []
     except Exception as exc:  # the answer must never be lost
         log.warning("pure-language: whole-answer rewrite failed: %s", exc)
         return text
-    for i, g in zip(idxs, got):
-        if g and g.strip() and _structure_ok(lines[i], g) and re.search("[%s]" % chars, g):
-            hits.append(("rewritten", lines[i].strip()[:60], g.strip()[:60]))
-            lines[i] = g
+    for i, orig_body, g in zip(idxs, orig_bodies, got):
+        if not (g and g.strip() and _structure_ok(orig_body, g)):
+            continue
+        if not same_script:
+            ok = bool(re.search("[%s]" % chars, g))
+        elif target == "ja" and lang == "zh":
+            ok = g.strip() != orig_body.strip() and (bool(_KANA_RE.search(g)) or not wrong_language(g, target, allowed, min_letters=12))
+        else:
+            ok = g.strip() != orig_body.strip() and not wrong_language(g, target, allowed, min_letters=12)
+        if ok:
+            cr = "\r" if lines[i].endswith("\r") else ""
+            hits.append(("rewritten", orig_body.strip()[:60], g.strip()[:60]))
+            lines[i] = g + cr
     return "\n".join(lines)
 
 
 def _sentences(line):
-    """(start, end) of sentences in a line: split after . ! ? 。 when whitespace
-    follows and the point is outside inline code."""
-    out, start, ticks = [], 0, 0
+    """(start, end) of sentences in a line: split after sentence punctuation
+    outside inline code."""
+    codes = [(m.start(), m.end()) for m in _INLINE_CODE.finditer(line)]
+    out, start, ci = [], 0, 0
+    n = len(line)
     for k, ch in enumerate(line):
-        if ch == "`":
-            ticks += 1
-        elif (ch in ".!?。！？" and ticks % 2 == 0 and k + 1 < len(line) and line[k + 1] == " "):
+        while ci < len(codes) and codes[ci][1] <= k:
+            ci += 1
+        if ci < len(codes) and codes[ci][0] <= k < codes[ci][1]:
+            continue
+        if ch in ".!?" and k + 1 < n and line[k + 1] == " ":
             end = k + 1
-            while end < len(line) and line[end] == " ":
+            while end < n and line[end] == " ":
                 end += 1
             out.append((start, k + 1))
             start = end
-    if start < len(line):
-        out.append((start, len(line)))
+        elif ch in "。！？" and k + 1 < n and line[k + 1] not in "」』”）)]\"'":
+            end = k + 1
+            while end < n and line[end] == " ":
+                end += 1
+            out.append((start, k + 1))
+            start = end
+    if start < n:
+        out.append((start, n))
     return out
 
 
@@ -1134,39 +1340,46 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
                               lang, pre_hits, limit=max(60, int(max_lines)))
         return text, pre_hits                 # never sprinkle marks over an untranslated answer
     context = (user_text or "") + "\n" + (context or "")
-    parts = _CODE_RE.split(text)
-    code_terms = {w.lower() for c in parts[1::2] for w in re.findall(r"[A-Za-z]{2,}", c)}
+    parts = _split_code_blocks(text)
+    code_terms = {
+        w.lower()
+        for c in [*parts[1::2], *(m.group(0) for p in parts[::2] for m in _INLINE_CODE.finditer(p))]
+        for w in re.findall(r"[A-Za-z]{2,}", c)
+    }
     exempt = set(user_words) | code_terms
     user_cjk = set(user_cjk)
     kw = dict(target=target, allowed=allowed, user_text=user_text, context=context)
     model_all = bool(rewrite and rewriter is not None and not local_first)
-    needs = (lambda r: r.unresolved or bool(r.hits)) if model_all else (lambda r: r.unresolved)
+    needs = (lambda r: r.unresolved or any(h[0] != "cjk-gloss" for h in r.hits)) if model_all else (lambda r: r.unresolved)
     hits, pending, split_parts = pre_hits, [], {}
     for i in range(0, len(parts), 2):
         lines = parts[i].split("\n")
-        tech = technical_lines(lines)
+        bodies = [l[:-1] if l.endswith("\r") else l for l in lines]
+        tech = technical_lines(bodies)
         for j, line in enumerate(lines):
             if j in tech:
                 continue                          # pasted prompt / output / trace line
-            r = _clean_line(line, exempt, user_cjk, final=not rewrite, **kw)
+            cr = "\r" if line.endswith("\r") else ""
+            body = line[:-1] if cr else line
+            r = _clean_line(body, exempt, user_cjk, final=not rewrite, **kw)
             hits.extend(r.hits)
             if needs(r):
-                pending.append((i, j, line))
-            lines[j] = r.text
+                pending.append((i, j, body, cr))
+            lines[j] = r.text + cr
         split_parts[i] = lines
     if pending:
         ck = lambda o: (target, tuple(sorted(allowed)), o)
         # Long lines: send only the sentences that leak, so the model writes (and bills)
         # far fewer output tokens than the whole paragraph.
         plans = []                                 # per pending line: [(start, end)] units
-        for _, _, orig in pending:
+        for _, _, orig, _ in pending:
             units = []
-            if len(orig) > 80:
+            if len(orig) > 80 and not orig.lstrip().startswith("|"):
                 for a, b in _sentences(orig):
                     if needs(_clean_line(orig[a:b], exempt, user_cjk, final=False, **kw)):
                         units.append((a, b))
             plans.append(units or [(0, len(orig))])
-        todo = [orig[a:b] for (_, _, orig), units in zip(pending, plans) for a, b in units]
+        todo = [orig[a:b] for (_, _, orig, _), units in zip(pending, plans) for a, b in units]
         todo = [u for u in dict.fromkeys(todo) if ck(u) not in _REWRITE_CACHE][:max(1, int(max_lines))]
         if todo and rewrite and rewriter is not None:
             got = []
@@ -1179,14 +1392,14 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
                     if len(_REWRITE_CACHE) >= _CACHE_MAX:
                         _REWRITE_CACHE.pop(next(iter(_REWRITE_CACHE)))
                     _REWRITE_CACHE[ck(o)] = g
-        for (i, j, orig), units in zip(pending, plans):
+        for (i, j, orig, cr), units in zip(pending, plans):
             cand, pos, used = [], 0, 0
             for a, b in units:                    # apply each verified unit; keep the rest
                 g = _REWRITE_CACHE.get(ck(orig[a:b]))
                 cand.append(orig[pos:a])
                 g = (g if (a, b) == (0, len(orig)) else (g or "").strip()) if g and g.strip() else None
-                if g is not None and not any(h[0].endswith("mark") for h in
-                                             _clean_line(g, exempt, user_cjk, final=True, **kw).hits):
+                if g is not None and g != orig[a:b] and not any(
+                        h[0].endswith("mark") for h in _clean_line(g, exempt, user_cjk, final=True, **kw).hits):
                     cand.append(g)
                     used += 1
                 else:
@@ -1197,7 +1410,7 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
             if used:
                 hits.append(("rewritten", orig.strip()[:60], fixed.text.strip()[:60]))
             hits.extend(h for h in fixed.hits if h[0].endswith(("mark", "read")))
-            split_parts[i][j] = fixed.text
+            split_parts[i][j] = fixed.text + cr
     for i, lines in split_parts.items():
         parts[i] = "\n".join(lines)
     # what neither the model nor the rules could fix: left as written, or flagged with ⚠
@@ -1243,10 +1456,11 @@ def resolve_turn(memo, session_id, msg, default="en"):
     _sticky = memo.setdefault("sticky", {})
     _last = memo.setdefault("last", {})
     msg = strip_host_notes(msg)
-    full = _find_cmd(_FULL_CMD, msg, commands_only=True)
+    prose = _strip_noise(msg)
+    full = _find_cmd(_FULL_CMD, prose, commands_only=True)
     if full and not _ONCE_RE.search(msg):
         _sticky[key] = full[-1]
-    part = set(_find_cmd(_PART_CMD, msg))
+    part = set(_find_cmd(_PART_CMD, prose, partial=True))
     once = bool(full) and bool(_ONCE_RE.search(msg))
     if once:
         _sticky.pop(key, None)
@@ -1261,7 +1475,7 @@ def resolve_turn(memo, session_id, msg, default="en"):
         _last[key] = target
     allowed = {target} | part
     # languages of pasted / quoted material are allowed (quoting, translating)
-    t = strip_technical(_CODE_RE.sub(" ", rest))
+    t = strip_technical(_strip_code(rest))
     t = re.sub(r"https?://\S+|\S+[\\/]\S+", " ", t)
     c = _script_counts(t)
     if c["ko"] >= 6: allowed.add("ko")
@@ -1282,9 +1496,9 @@ def resolve_turn(memo, session_id, msg, default="en"):
 
 def _short_latin(msg, rest):
     own = msg.replace(rest, "") if rest else msg
-    words = re.findall(r"[A-Za-zÀ-ÿĀ-ž']+", own)
+    words = re.findall(r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF']+", own)
     return (len(words) <= 3 and sum(len(w) for w in words) < 25
-            and not any(ch.isalpha() and ord(ch) > 0x24F for ch in own))
+            and not any(ch.isalpha() and not (ord(ch) <= 0x24F or 0x1E00 <= ord(ch) <= 0x1EFF) for ch in own))
 
 
 # Said right after a progress note (the text between tool calls) came out in another language.

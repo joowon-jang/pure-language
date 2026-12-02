@@ -24,27 +24,46 @@ DEFAULTS = {
 }
 
 
-def load(paths):
-    """Merge the JSON files in ``paths`` (later wins) over DEFAULTS."""
+def _int(val, default):
+    if isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def load(paths, inline=None):
+    """Merge the JSON files in ``paths``, inline settings, and ``PURE_LANGUAGE_CONFIG`` over DEFAULTS."""
     cfg = dict(DEFAULTS)
-    env = os.environ.get("PURE_LANGUAGE_CONFIG")
-    for path in list(paths) + ([env] if env else []):
+
+    def merge_file(path):
         try:
             with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, ValueError):
-            continue
+            return
         if isinstance(data, dict):
             cfg.update({k: v for k, v in data.items() if k in DEFAULTS})
-    try:
-        cfg["timeout"] = max(5, min(20, int(cfg["timeout"])))
-        cfg["max_lines"] = max(1, int(cfg["max_lines"]))
-        cfg["stop_min_hits"] = max(1, int(cfg["stop_min_hits"]))
-    except (TypeError, ValueError):
-        for k in ("timeout", "max_lines", "stop_min_hits"):
-            cfg[k] = DEFAULTS[k]
+
+    for path in list(paths):
+        merge_file(path)
+    if isinstance(inline, dict):
+        cfg.update({k: v for k, v in inline.items() if k in DEFAULTS and v is not None})
+    env = os.environ.get("PURE_LANGUAGE_CONFIG")
+    if env:
+        merge_file(env)
+
+    cfg["timeout"] = max(5, min(20, _int(cfg["timeout"], DEFAULTS["timeout"])))
+    cfg["max_lines"] = max(1, _int(cfg["max_lines"], DEFAULTS["max_lines"]))
+    cfg["stop_min_hits"] = max(1, _int(cfg["stop_min_hits"], DEFAULTS["stop_min_hits"]))
+    if cfg["stop_action"] not in ("rewrite", "off"):
+        cfg["stop_action"] = "rewrite"
     if cfg["local_fix"] not in ("fallback", "first"):
         cfg["local_fix"] = "fallback"
     if not isinstance(cfg["default_language"], str) or not cfg["default_language"]:
         cfg["default_language"] = "en"
+    for k in ("rewrite", "hold_stream", "tool_reminder", "mark", "log"):
+        if not isinstance(cfg[k], bool):
+            cfg[k] = DEFAULTS[k]
     return cfg

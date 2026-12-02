@@ -89,6 +89,7 @@ const WORD_RE = new RegExp(
 );
 // a period ends the word only at a sentence end ("legally."), not in "file.txt"
 const LATIN_RE = /(?<![A-Za-z0-9_./\\:@#%=&?+~-])([A-Za-z]{2,})(?![A-Za-z0-9_/\\:@#%=&?+~-]|\.[A-Za-z0-9_])/g;
+const LATIN_CONTRACTION_RE = /(?<![A-Za-z0-9_./\\:@#%=&?+~'-])([A-Za-z]{2,}(?:'[A-Za-z]+)?)(?![A-Za-z0-9_/\\:@#%=&?+~'-]|\.[A-Za-z0-9_])/g;
 const HANGUL_CH = /[\uAC00-\uD7A3]/;
 const LATIN_ALLOW = set(T.LATIN_ALLOW);
 const PROPER_COLLIDE = set(T.PROPER_COLLIDE);
@@ -99,13 +100,71 @@ const PARTICLE_RE = /^(으로|이랑|이|가|은|는|을|를|과|와|로|랑)(?=
 const PAIR = T.PAIR;
 const VERBAL_RE = /^(는데|는지|는다|는|고|면|지만|니까|다|서|도록|려|며|겠|었|았|자|게|기)/;
 
-export const CODE_RE = new RegExp(
-  "(^[ \\t]*(?:```|~~~)[^\\n]*\\n.*?^[ \\t]*(?:```|~~~)[ \\t]*$" +
+export const INLINE_CODE = /``(?:[^`\n]|`(?!\x60)){1,200}``|`[^`\n]+`/g;
+const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/;
+const FENCE_CLOSE_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
+const INDENT_CODE_RE = /^(?: {4}|\t)(?![ \t]*(?:[-*+>][ \t]|\d+[.)][ \t]))/;
+const BLOCK_CODE_RE = new RegExp(
+  "(^[ \\t]*(?:```|~~~)[^\\r\\n]*\\r?\\n.*?^[ \\t]*(?:```|~~~)[ \\t]*\\r?$" +
     "|^[ \\t]*(?:```|~~~)[\\s\\S]*(?![\\s\\S])" +
-    "|(?:^(?: {4}|\\t)[^\\n]*\\n?)+" +
-    "|`[^`\\n]+`)",
+    "|(?:^(?: {4}|\\t)(?![ \\t]*(?:[-*+>][ \\t]|\\d+[.)][ \\t]))[^\\n]*\\n?)+)",
   "gsm",
 );
+export const CODE_RE = new RegExp(
+  "(^[ \\t]*(?:```|~~~)[^\\r\\n]*\\r?\\n.*?^[ \\t]*(?:```|~~~)[ \\t]*\\r?$" +
+    "|^[ \\t]*(?:```|~~~)[\\s\\S]*(?![\\s\\S])" +
+    "|(?:^(?: {4}|\\t)(?![ \\t]*(?:[-*+>][ \\t]|\\d+[.)][ \\t]))[^\\n]*\\n?)+" +
+    "|``(?:[^`\\n]|`(?!\\x60)){1,200}``|`[^`\\n]+`)",
+  "gsm",
+);
+
+/** Split markdown ``text`` into alternating ``[prose, code, prose, ...]`` chunks. */
+export function splitCodeBlocks(text) {
+  if (!text) return [""];
+  const parts = [""];
+  let fence = null;
+  let inIndent = false;
+  for (const raw of text.match(/[^\n]*\n|[^\n]+/g) || []) {
+    let line = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
+    if (line.endsWith("\r")) line = line.slice(0, -1);
+    if (fence !== null) {
+      parts[parts.length - 1] += raw;
+      const m = FENCE_CLOSE_RE.exec(line);
+      if (m && m[1][0] === fence[0] && m[1].length >= fence[1]) {
+        fence = null;
+        parts.push("");
+      }
+      continue;
+    }
+    const m = FENCE_OPEN_RE.exec(line);
+    if (m && (m[1][0] === "~" || !m[2].includes("`"))) {
+      if (inIndent) {
+        parts[parts.length - 1] += raw;
+        inIndent = false;
+      } else {
+        parts.push(raw);
+      }
+      fence = [m[1][0], m[1].length];
+    } else if (INDENT_CODE_RE.test(line)) {
+      if (inIndent) parts[parts.length - 1] += raw;
+      else {
+        parts.push(raw);
+        inIndent = true;
+      }
+    } else if (inIndent) {
+      inIndent = false;
+      parts.push(raw);
+    } else {
+      parts[parts.length - 1] += raw;
+    }
+  }
+  return parts;
+}
+
+function stripCode(text) {
+  const parts = splitCodeBlocks(text || "");
+  return parts.filter((_, i) => i % 2 === 0).join(" ").replace(INLINE_CODE, " ");
+}
 
 // Pasted terminal / log material
 const TERM_PROMPT_RE = new RegExp(
@@ -191,7 +250,10 @@ const FULL_CMD = [
   new RegExp(`(?:用|以|请用|請用)\\s*(?<l>${ALIAS_ALT})\\s*(?:回答|回复|回覆|答复|说明|說明|交流|对话|說|说)`, "gi"),
 ];
 const PART_CMD = [
-  new RegExp(`(?<l>${ALIAS_ALT})\\s*(?:으로|로)?\\s*[^\\n]{0,15}?(?:작성|써|쓰|번역|초안|만들|보내|준비|표현|예시|문구|메일|원문|그대로)`, "gi"),
+  new RegExp(
+    `(?<l>${ALIAS_ALT})\\s*(?:으로|로)?\\s*[^\\n]{0,15}?(?:작성|써|쓰|번역|초안|만들|보내|준비|(?:표현|예시|문구|메일|원문|그대로)[^\\n]{0,12}?(?:알려|보여|써|쓰|작성|만들|넣어|포함|같이|함께|붙여|적어|줘|주세|부탁|추천|제시))`,
+    "gi",
+  ),
   new RegExp(`(?:translate|draft|write|compose|phrase)[^\\n]{0,40}?(?:in|into)\\s+(?<l>${ALIAS_ALT})`, "gi"),
   new RegExp(`(?<l>${ALIAS_ALT})\\s*(?:に翻訳|で書いて|の文面|に訳)`, "gi"),
   new RegExp(`(?:翻译成|翻譯成|译成|写成)\\s*(?<l>${ALIAS_ALT})`, "gi"),
@@ -201,7 +263,7 @@ const URL_OR_PATH = /https?:\/\/\S+|\S+[\\/]\S+/g;
 const VI_CHARS = /[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/gi;
 
 function stripNoise(msg) {
-  msg = stripTechnical(msg.replace(CODE_RE, " "));
+  msg = stripTechnical(stripCode(msg));
   msg = msg.replace(URL_OR_PATH, " ");
   return splitlines(msg).filter((l) => !lstrip(l).startsWith(">")).join("\n");
 }
@@ -213,16 +275,16 @@ function scriptCounts(text) {
     ko: findAll(/[\uAC00-\uD7A3]/, text).length,
     ja: findAll(/[\u3040-\u30FF]/, text).length,
     han: runLen(HAN_RUN, text),
-    latin: findAll(/[A-Za-zÀ-ÿĀ-ž]/, text).length,
+    latin: findAll(/[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]/, text).length,
     vi: findAll(VI_CHARS, text).length,
   };
   for (const [s, rx] of Object.entries(SCRIPT_RE)) c[s] = runLen(rx, text);
   return c;
 }
 
-function latinLang(text) {
-  const words = findAll(/[a-zà-ÿā-ž']+/, text.toLowerCase()).map((m) => m[0]);
-  if (!words.length) return "en";
+function latinScores(text) {
+  const words = findAll(/[a-z\u00E0-\u00FF\u0100-\u024F\u1E00-\u1EFF']+/, text.toLowerCase()).map((m) => m[0]);
+  if (!words.length) return {};
   const ws = set(words);
   const scores = {};
   for (const [l, st] of Object.entries(STOP)) {
@@ -232,16 +294,22 @@ function latinLang(text) {
     scores[l] = n;
   }
   if (findAll(VI_CHARS, text).length >= 2) scores.vi = (scores.vi || 0) + 3;
+  return scores;
+}
+
+function latinLang(text) {
+  const scores = latinScores(text);
+  if (!Object.keys(scores).length) return "en";
   const best = argmax(scores);
   return scores[best] ? best : "en";
 }
 
-function cyrillicLang(text) {
+function cyrillicInfo(text) {
   const t = text.toLowerCase();
-  if (/[іїєґ]/.test(t)) return "uk";
-  if (/[әғқңөұүһі]/.test(t)) return "kk";
-  if (/[өү]/.test(t)) return "mn";
-  if (/[ђћџљњј]/.test(t)) return "sr";
+  if (/[іїєґ]/.test(t)) return ["uk", true, {}];
+  if (/[әғқңөұүһі]/.test(t)) return ["kk", true, {}];
+  if (/[өү]/.test(t)) return ["mn", true, {}];
+  if (/[ђћџљњј]/.test(t)) return ["sr", true, {}];
   const ws = set(findAll(/[\u0400-\u04FF]+/, t).map((m) => m[0]));
   const scores = {};
   for (const l of ["ru", "bg", "uk", "sr"]) {
@@ -250,8 +318,10 @@ function cyrillicLang(text) {
     scores[l] = n;
   }
   const best = argmax(scores);
-  return scores[best] ? best : "ru";
+  return [scores[best] ? best : "ru", false, scores];
 }
+
+const cyrillicLang = (text) => cyrillicInfo(text)[0];
 
 function arabicLang(text) {
   if (/[ٹڈڑںےۓ]/.test(text)) return "ur";
@@ -301,22 +371,31 @@ const KO_REQUEST_AFTER_RE = new RegExp(
   "(?:해|하세요|하십시오|하시오|하라|해라|하자|합시다|할\\s*것|하도록|해야|하면|하기\\s*바|하길|" +
   "줘|주세요|주십시오|주시|주라|부탁|바랍|바래|요청|[.!]?\\s*$)");
 const ASK_WHY_RE = /\b(?:why|did you|didn't you|have you|were you)\b|왜|어째서|なぜ|どうして|为什么|為什麼/i;
+const PART_NEG_KO = /(?:지\s*말|지\s*마|지\s*않|(?<![\uAC00-\uD7A3])안\s*(?:써|쓰|해)|생략|제외|(?<![\uAC00-\uD7A3])빼[줘고서면]|없애|금지|(?<![\uAC00-\uD7A3])말고|섞여|섞이|끼어|들어갔|나왔|나와|나오)/;
+const PART_PAST_RE = /^\s*(?:했|하였|되었|하지\s*않|안\s*했)/;
+const PART_NEG_EN = /\b(?:don't|do not|never|avoid|without|stop|not)\s+$/i;
 
-function findCmd(patterns, msg, commandsOnly = false) {
+function findCmd(patterns, msg, commandsOnly = false, partial = false) {
   const found = [];
   msg = msg || "";
   for (const pat of patterns) {
     for (const m of msg.matchAll(pat)) {
       const lang = ALIAS_TO_LANG[m.groups.l.toLowerCase()];
       if (!lang) continue;
-      if (commandsOnly) {
+      if (commandsOnly || partial) {
         const end = m.index + m[0].length;
-        const a = msg.lastIndexOf("\n", m.index - 1) + 1;
-        const b = msg.indexOf("\n", end);
-        const line = msg.slice(a, b >= 0 ? b : msg.length);
-        if (PAST_AFTER_RE.test(msg.slice(end)) || ASK_WHY_RE.test(line)) continue;
+        const a = m.index ? msg.lastIndexOf("\n", m.index - 1) + 1 : 0;
+        const nb = msg.indexOf("\n", end);
+        const b = nb >= 0 ? nb : msg.length;
+        const line = msg.slice(a, b);
+        if (ASK_WHY_RE.test(line)) continue;
         // "영어로 대답하고", "영어로 답하는": a description, not a request
-        if (pat === patterns[0] && !KO_REQUEST_AFTER_RE.test(msg.slice(end))) continue;
+        if (commandsOnly && (PAST_AFTER_RE.test(msg.slice(end)) || (pat === patterns[0] && !KO_REQUEST_AFTER_RE.test(msg.slice(end))))) continue;
+        if (partial) {
+          if (PART_PAST_RE.test(msg.slice(end))) continue;
+          if (pat === patterns[0] && PART_NEG_KO.test(msg.slice(m.index, Math.min(b, end + 20)))) continue;
+          if (pat === patterns[1] && PART_NEG_EN.test(msg.slice(Math.max(a, m.index - 20), m.index))) continue;
+        }
       }
       found.push([m.index, lang]);
     }
@@ -330,14 +409,14 @@ const GUARD_PREFIXES = [...new Set([
 ].filter((t) => t.slice(0, 40).includes("]")).map((t) => t.slice(0, t.indexOf("]") + 1)).concat(["[pure-language]"]))];
 // notices the host appends to the user's message ("[System: The skills ... changed ...]")
 // up to 40 lines, each scanned with [^\n] only: linear, same as the Python engine
-const HOST_NOTE_RE = /^[ \t]*\[(?:System|SYSTEM|IMPORTANT|Note|NOTE|Context|CONTEXT)\b(?:[^\n]*\n){0,40}?[^\n]*\][ \t]*$/gm;
+const HOST_NOTE_RE = /^[ \t]*\[(?:System|SYSTEM|IMPORTANT|Note|NOTE|Context|CONTEXT)\b(?:[^\n]*\n){0,40}?[^\r\n]*\][ \t]*\r?$/gm;
 // the whole message is the host's (background job finished, nudges)
 const HOST_TURN_RE = /^\s*\[(?:System|SYSTEM|IMPORTANT)\s*:/;
 // one-line wrapper tags ("[OUT-OF-BAND USER MESSAGE — ...]", "[/OUT-OF-BAND USER MESSAGE]")
 // words and separators never overlap and the tail is capped: linear
-const HOST_TAG_RE = /^[ \t]*\[\/?[A-Z][A-Z0-9]*(?:[ _-][A-Z0-9]+)+\b[^\]\n]{0,200}\][ \t]*$/gm;
+const HOST_TAG_RE = /^[ \t]*\[\/?[A-Z][A-Z0-9]*(?:[ _-][A-Z0-9]+)+\b[^\]\r\n]{0,200}\][ \t]*\r?$/gm;
 // Hermes appends attached files and their warnings below the typed text, up to the end
-const HOST_FOOTER_RE = /^--- (?:Context Warnings|Attached Context) ---[ \t]*$/m;
+const HOST_FOOTER_RE = /^--- (?:Context Warnings|Attached Context) ---[ \t]*\r?$/m;
 
 /** The user's own words: drop host notices, attachments and this plugin's rule lines. */
 export function stripHostNotes(msg) {
@@ -349,9 +428,13 @@ export function stripHostNotes(msg) {
   return strip(splitlines(msg).filter((l) => !GUARD_PREFIXES.some((p) => lstrip(l).startsWith(p))).join("\n"));
 }
 
+function userProse(msg) {
+  return stripNoise(stripHostNotes(msg));
+}
+
 /** Languages the user explicitly asked to appear (only these are announced). */
 export function requestedLanguages(msg) {
-  return set(findCmd(PART_CMD, msg || ""));
+  return set(findCmd(PART_CMD, userProse(msg), false, true));
 }
 
 /** The rule text injected before the answer; ``full`` after a leak. */
@@ -372,7 +455,7 @@ export function guardFor(target, allowed, full = false) {
 // ------------------------------------------------- non-Korean target scanning
 const spansOf = (re, line) => findAll(re, line).map((m) => [m.index, m.index + m[0].length]);
 
-function scanForeign(line, target, allowed, exempt, userText, res, final, scriptsOnly = false) {
+function scanForeign(line, target, allowed, exempt, userText, res, final, scriptsOnly = false, hide = false) {
   const ok = set([...allowed].map((l) => LANG_SCRIPT[l] ?? "latin"));
   ok.add(LANG_SCRIPT[target] ?? "latin");
   let spans = [];
@@ -400,7 +483,7 @@ function scanForeign(line, target, allowed, exempt, userText, res, final, script
     } else if (target !== "en" && !allowed.has("en") && LANG_SCRIPT[target] === "latin") {
       const stop = STOP[target] || new Set();
       const coll = EN_COLLIDE[target] || new Set();
-      for (const m of line.matchAll(LATIN_RE)) {
+      for (const m of line.matchAll(LATIN_CONTRACTION_RE)) {
         const w = m[1];
         const low = w.toLowerCase();
         if (EN_DISTINCT.has(low) && !stop.has(low) && !coll.has(low) && !exempt.has(low) &&
@@ -422,7 +505,8 @@ function scanForeign(line, target, allowed, exempt, userText, res, final, script
   let pos = 0;
   for (const [a, b] of spans) {
     if (a < pos) continue;
-    out.push(line.slice(pos, b), MK);
+    if (hide) out.push(line.slice(pos, a), "…");
+    else out.push(line.slice(pos, b), MK);
     pos = b;
   }
   out.push(line.slice(pos));
@@ -479,8 +563,8 @@ function fixParticle(repl, rest) {
 const newLine = () => ({ text: "", hits: [], unresolved: false });
 const hasZh = (s) => [...s].some((c) => ZH_FUNC.has(c));
 
-function cleanCjk(seg, userCjk, res, final) {
-  for (const [src, dst] of Object.entries(PUNCT_MAP)) if (seg.includes(src)) seg = seg.split(src).join(dst);
+function cleanCjk(seg, userCjk, res, final, hide = false, convertPunct = true) {
+  if (convertPunct) for (const [src, dst] of Object.entries(PUNCT_MAP)) if (seg.includes(src)) seg = seg.split(src).join(dst);
   if (!CJK_RE.test(seg)) return seg;
   const out = [];
   let pos = 0;
@@ -523,7 +607,7 @@ function cleanCjk(seg, userCjk, res, final) {
         text += reading;
       } else {
         res.hits.push(["cjk-mark", piece, ctx]);
-        text += piece + MK;
+        text += hide ? "…" : piece + MK;
       }
     }
     if (text && text[0] !== MK && isSyl(text[0])) {
@@ -531,10 +615,12 @@ function cleanCjk(seg, userCjk, res, final) {
       if (!HANGUL_CH.test(prev)) text = initialRule(text[0]) + text.slice(1);
     }
     out.push(text);
-    const [ptxt, used] = fixParticle(text, seg.slice(pos));
-    if (used) {
-      out.push(ptxt);
-      pos += used;
+    if (!hide || !text.endsWith("…")) {
+      const [ptxt, used] = fixParticle(text, seg.slice(pos));
+      if (used) {
+        out.push(ptxt);
+        pos += used;
+      }
     }
   }
   out.push(seg.slice(pos));
@@ -558,21 +644,34 @@ function englishPhrases(seg, exempt) {
 
 const PROSE_SUFFIX = /(?:ly|tion|sion|ment|ness|ive|ful|ous|able|ible|ity|ance|ence)$/;
 
-function cleanLatin(seg, exempt, res, final, gluedOnly = false) {
+function cleanLatin(seg, exempt, res, final, gluedOnly = false, hide = false) {
   const phrases = gluedOnly ? [] : englishPhrases(seg, exempt);
+  const phraseSpans = [];
   if (phrases.length) {
     for (const m of phrases) {
       res.hits.push([`en-phrase-${final ? "mark" : "rewrite"}`, m[0], seg.slice(Math.max(0, m.index - 20), m.index + m[0].length + 20)]);
     }
-    if (!final) res.unresolved = true;
-    else {
+    if (!final) {
+      res.unresolved = true;
+      for (const m of phrases) phraseSpans.push([m.index, m.index + m[0].length]);
+    } else if (hide) {
       const out = [];
       let pos = 0;
       for (const m of phrases) {
+        out.push(seg.slice(pos, m.index), "…");
+        pos = m.index + m[0].length;
+      }
+      out.push(seg.slice(pos));
+      seg = out.join("");
+    } else {
+      const out = [];
+      let pos = 0;
+      phrases.forEach((m, k) => {
         const end = m.index + m[0].length;
         out.push(seg.slice(pos, end), MK);
         pos = end;
-      }
+        phraseSpans.push([m.index + k, end + k]);
+      });
       out.push(seg.slice(pos));
       seg = out.join("");
     }
@@ -583,6 +682,7 @@ function cleanLatin(seg, exempt, res, final, gluedOnly = false) {
     const start = m.index;
     const end = start + m[0].length;
     if (start < pos) continue;
+    if (phraseSpans.some(([pa, pb]) => pa <= start && end <= pb)) continue;
     const word = m[1];
     const low = word.toLowerCase();
     if (isUpper(word)) continue;
@@ -618,7 +718,7 @@ function cleanLatin(seg, exempt, res, final, gluedOnly = false) {
       out.push(word);
     } else {
       res.hits.push(["en-mark", word, ctx]);
-      out.push(word + MK);
+      out.push(hide ? "…" : word + MK);
     }
   }
   out.push(seg.slice(pos));
@@ -627,11 +727,30 @@ function cleanLatin(seg, exempt, res, final, gluedOnly = false) {
 
 const TARGET_CHARS = T.TARGET_CHARS;
 const TECH_CH = /[\\/:._=<>|*[\]{}()'"$#@-]/;
-const TRIM_CH = " \t,.;!?()\"'“”‘’「」";
+const TRIM_CH = " \t\r,.;!?()\"'“”‘’「」";
+const QUOTED_RE = /"([^"\n]+)"|(?<![A-Za-z])'([^'\n]+)'|“([^”\n]+)”|‘([^’\n]+)’|「([^」\n]+)」/g;
+const VERBATIM_SEP_RE = /(?:^(?:[-*+>]|\d+[.)])\s+|,\s+|\(\s*|:\s+)/g;
 
 function targetChars(target) {
   const script = LANG_SCRIPT[target] ?? "latin";
   return TARGET_CHARS[script] ?? SCRIPT_RANGES[script] ?? "";
+}
+
+function trimSpan(line, a, b) {
+  while (a < b && TRIM_CH.includes(line[a])) a++;
+  while (b > a && TRIM_CH.includes(line[b - 1])) b--;
+  return [a, b];
+}
+
+function isVerbatimQuote(piece, context) {
+  if (!piece || !context.includes(piece)) return false;
+  const cjk = CJK_RE.test(piece) || HANGUL_RUN.test(piece);
+  return (
+    pySplitWs(piece).length >= 3 ||
+    cpLen(piece) >= 16 ||
+    (cjk && cpLen(piece) >= 10) ||
+    (TECH_CH.test(piece) && cpLen(piece) >= 6)
+  );
 }
 
 function verbatimSpans(line, target, context) {
@@ -639,16 +758,39 @@ function verbatimSpans(line, target, context) {
   const chars = targetChars(target);
   if (!chars) return [];
   const spans = [];
-  for (const m of line.matchAll(new RegExp(`[^${chars}\\n]+`, "g"))) {
-    let a = m.index;
-    let b = a + m[0].length;
-    while (a < b && TRIM_CH.includes(line[a])) a++;
-    while (b > a && TRIM_CH.includes(line[b - 1])) b--;
-    const piece = line.slice(a, b);
-    if (!piece || !context.includes(piece)) continue;
-    const cjk = CJK_RE.test(piece) || HANGUL_RUN.test(piece);
-    if (pySplitWs(piece).length >= 3 || cpLen(piece) >= 16 || (cjk && cpLen(piece) >= 10) ||
-        (TECH_CH.test(piece) && cpLen(piece) >= 6)) spans.push([a, b]);
+  for (const m of line.matchAll(new RegExp(`[^${chars}\`\\n]+`, "g"))) {
+    const ms = m.index;
+    const me = ms + m[0].length;
+    const [a, b] = trimSpan(line, ms, me);
+    if (isVerbatimQuote(line.slice(a, b), context)) {
+      spans.push([a, b]);
+      continue;
+    }
+    let found = false;
+    for (const q of line.slice(ms, me).matchAll(QUOTED_RE)) {
+      const [qa, qb] = trimSpan(line, ms + q.index + 1, ms + q.index + q[0].length - 1);
+      if (isVerbatimQuote(line.slice(qa, qb), context)) {
+        spans.push([qa, qb]);
+        found = true;
+      }
+    }
+    if (found) continue;
+    for (const segM of line.slice(a, b).matchAll(/[^|—–\n]+/g)) {
+      const [sa, sb] = trimSpan(line, a + segM.index, a + segM.index + segM[0].length);
+      if (isVerbatimQuote(line.slice(sa, sb), context)) {
+        spans.push([sa, sb]);
+        continue;
+      }
+      let k = 0;
+      for (const sep of line.slice(sa, sb).matchAll(VERBATIM_SEP_RE)) {
+        if (k++ >= 12) break;
+        const [ta, tb] = trimSpan(line, sa + sep.index + sep[0].length, sb);
+        if (isVerbatimQuote(line.slice(ta, tb), context)) {
+          spans.push([ta, tb]);
+          break;
+        }
+      }
+    }
   }
   return spans;
 }
@@ -656,13 +798,15 @@ function verbatimSpans(line, target, context) {
 // File paths, URLs and Hermes `MEDIA:` lines name real files: one changed character
 // (専用 -> 전용, 【 -> [) points the link at a file that does not exist.
 const PATH_RE = new RegExp(
-  "(?<![A-Za-z0-9_])MEDIA:[^\\n]*" +
+  "(?<![A-Za-z0-9_])MEDIA:[^\\r\\n]*" +
   "|(?<![A-Za-z0-9_])(?:https?|file)://[^\\s<>`\"']+" +
   "|(?<![A-Za-z0-9_])[A-Za-z]:[\\\\/][^\\s<>`\"'|*?]*" +
   "|(?<![A-Za-z0-9_\\\\/])(?:\\\\\\\\|~[\\\\/]|\\.\\.?[\\\\/])[^\\s<>`\"'|*?]*" +
   "|(?<![A-Za-z0-9_\\uAC00-\\uD7A3/\\\\:.])/(?:[^\\s/<>`\"']+/)+[^\\s<>`\"']*",
   "g");
 const PATH_TAIL = ".,;:!?";
+const URL_PARTICLE_RE = /(?<=[A-Za-z0-9_-])(?:에서|으로|로|을|를|은|는|이|가|의|에|와|과|도|만)$/;
+const MD_LINK_RE = /\[[^\]\n]+\]\(([^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)/g;
 
 const countIn = (s, ch) => s.split(ch).length - 1;
 
@@ -674,8 +818,23 @@ export function pathSpans(line) {
     if (!line.startsWith("MEDIA:", a)) {
       while (b > a && (PATH_TAIL.includes(line[b - 1]) ||
              (line[b - 1] === ")" && countIn(line.slice(a, b), "(") < countIn(line.slice(a, b), ")")))) b--;
+      if (line.startsWith("http://", a) || line.startsWith("https://", a) || line.startsWith("file://", a)) {
+        const mKo = URL_PARTICLE_RE.exec(line.slice(a, b));
+        if (mKo) b -= mKo[0].length;
+      }
     }
     if (b - a >= 3) out.push([a, b]);
+  }
+  return out;
+}
+
+function mdLinkDests(line) {
+  const out = [];
+  for (const m of line.matchAll(MD_LINK_RE)) {
+    if (/[/\\.#:]/.test(m[1])) {
+      const destStart = m.index + m[0].length - 1 - m[1].length;
+      out.push([destStart, destStart + m[1].length]);
+    }
   }
   return out;
 }
@@ -690,16 +849,21 @@ function mergeSpans(spans) {
 }
 
 function cleanLine(line, exempt, userCjk, final, kw) {
+  const codes = findAll(INLINE_CODE, line).map((m) => [m.index, m.index + m[0].length]);
   const paths = pathSpans(line);
-  const spans = mergeSpans([...verbatimSpans(line, kw.target, kw.context), ...paths]);
+  const links = mdLinkDests(line);
+  const spans = mergeSpans([...codes, ...verbatimSpans(line, kw.target, kw.context), ...paths, ...links]);
   if (!spans.length) return cleanLineRaw(line, exempt, userCjk, final, kw);
   const keep = [];
   const maskedParts = [];
   let pos = 0;
   spans.forEach(([a, b], k) => {
-    // a path keeps its length, so "is there Hangul within 40 characters" reads the line as before
-    const isPath = paths.some(([p]) => a <= p && p < b);
-    const ph = String.fromCharCode(0xe000 + k).repeat(isPath ? cpLen(line.slice(a, b)) : 1);
+    // paths, links and inline code keep their length, so "is there Hangul within 40 characters" reads the line as before
+    const keepLen =
+      paths.some(([p, q]) => p < b && q > a) ||
+      links.some(([p, q]) => p < b && q > a) ||
+      codes.some(([p, q]) => p < b && q > a);
+    const ph = String.fromCharCode(0xe100 + k).repeat(keepLen ? cpLen(line.slice(a, b)) : 1);
     maskedParts.push(line.slice(pos, a), ph);
     keep.push([ph, line.slice(a, b)]);
     pos = b;
@@ -714,7 +878,11 @@ function cleanLine(line, exempt, userCjk, final, kw) {
 
 const GLOSS_RE = /([\u3040-\u30FF\u3400-\u9FFF\uF900-\uFAFF]+)\(([\uAC00-\uD7A3][\uAC00-\uD7A3 ·]*)\)/g;
 
-const fixGloss = (line, quoteOk) => line.replace(GLOSS_RE, (_, orig, gloss) => (quoteOk ? `${gloss}(\`${orig}\`)` : gloss));
+const fixGloss = (line, quoteOk, res = null) =>
+  line.replace(GLOSS_RE, (m0, orig, gloss, offset) => {
+    if (res) res.hits.push(["cjk-gloss", orig, line.slice(Math.max(0, offset - 20), offset + m0.length + 20)]);
+    return quoteOk ? `${gloss}(\`${orig}\`)` : gloss;
+  });
 
 function glued(text, start, end) {
   const before = start ? text[start - 1] : "";
@@ -737,23 +905,23 @@ function masked(text, rx, pick, fn) {
 }
 
 function cleanLineRaw(line, exempt, userCjk, final, kw) {
-  const { target, allowed, userText } = kw;
+  const { target, allowed, userText, hide = false } = kw;
   const res = newLine();
   if (target !== "ko") {
-    res.text = scanForeign(line, target, allowed, exempt, userText, res, final);
+    res.text = scanForeign(line, target, allowed, exempt, userText, res, final, false, hide);
     return res;
   }
   const cjkOk = allowed.has("ja") || allowed.has("zh");
-  let t = fixGloss(line, cjkOk);
-  if (!cjkOk) t = cleanCjk(t, userCjk, res, final);
+  let t = fixGloss(line, cjkOk, res);
+  if (!cjkOk) t = cleanCjk(t, userCjk, res, final, hide);
   else {
     const base = t;
     t = masked(base, CJK_RE, (m0, off) => glued(base, off, off + m0.length) || (!allowed.has("zh") && hasZh(m0)),
-      (x) => cleanCjk(x, userCjk, res, final));
+      (x) => cleanCjk(x, userCjk, res, final, hide, false));
   }
-  t = cleanLatin(t, exempt, res, final, allowed.has("en"));
-  if (!res.unresolved || final) t = scanForeign(t, target, allowed, exempt, userText, res, final, true);
-  else scanForeign(t, target, allowed, exempt, userText, res, final, true);
+  t = cleanLatin(t, exempt, res, final, allowed.has("en"), hide);
+  if (!res.unresolved || final) t = scanForeign(t, target, allowed, exempt, userText, res, final, true, hide);
+  else scanForeign(t, target, allowed, exempt, userText, res, final, true, hide);
   res.text = t;
   return res;
 }
@@ -782,7 +950,6 @@ export function parseRewrite(parsed, n) {
   return got.length === n ? got : null;
 }
 
-const INLINE_KEEP = /`[^`\n]+`|https?:\/\/\S+|\[[^\]]*\]\([^)]*\)/g;
 const PREFIX_RE = /^\s*(?:[-*+]|\d+[.)]|#{1,6}|>|\|)?\s*/;
 
 function structureOk(orig, neu) {
@@ -790,24 +957,29 @@ function structureOk(orig, neu) {
   if (strip(neu).includes("\n")) return false;
   if (strip(PREFIX_RE.exec(orig)[0]) !== strip(PREFIX_RE.exec(neu)[0])) return false;
   if (orig.split("|").length !== neu.split("|").length) return false;
-  if (findAll(INLINE_KEEP, orig).some((m) => !neu.includes(m[0]))) return false;
+  if (findAll(INLINE_CODE, orig).some((m) => !neu.includes(m[0]))) return false;
   if (pathSpans(orig).some(([a, b]) => !neu.includes(orig.slice(a, b)))) return false;
+  if (mdLinkDests(orig).some(([a, b]) => !neu.includes(`](${orig.slice(a, b)})`))) return false;
   return cpLen(neu) <= Math.max(40, cpLen(orig) * 3);
 }
 
-const FENCE = /^[ \t]*(```|~~~)/;
-const INLINE_CODE = /`[^`\n]+`/g;
-
 function proseIndexes(lines) {
+  const stripped = lines.map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
   const out = [];
-  let fenced = false;
-  const tech = technicalLines(lines);
-  lines.forEach((line, i) => {
-    if (FENCE.test(line)) {
-      fenced = !fenced;
+  let fence = null;
+  const tech = technicalLines(stripped);
+  stripped.forEach((line, i) => {
+    if (fence !== null) {
+      const m = FENCE_CLOSE_RE.exec(line);
+      if (m && m[1][0] === fence[0] && m[1].length >= fence[1]) fence = null;
       return;
     }
-    if (!fenced && !tech.has(i)) out.push(i);
+    const m = FENCE_OPEN_RE.exec(line);
+    if (m && (m[1][0] === "~" || !m[2].includes("`"))) {
+      fence = [m[1][0], m[1].length];
+      return;
+    }
+    if (!tech.has(i)) out.push(i);
   });
   return out;
 }
@@ -818,64 +990,119 @@ const letters = (text) => [...text].filter(isAlpha);
 export function wrongLanguage(text, target, allowed = new Set(), minLetters = 40) {
   allowed = new Set(allowed);
   const lines = (text || "").split("\n");
-  let prose = proseIndexes(lines).map((i) => lines[i].replace(INLINE_CODE, " ")).join("\n");
+  let prose = proseIndexes(lines)
+    .map((i) => (lines[i].endsWith("\r") ? lines[i].slice(0, -1) : lines[i]).replace(INLINE_CODE, " "))
+    .join("\n");
   prose = prose.replace(URL_OR_PATH, " ");
   const lets = letters(prose);
   if (lets.length < minLetters) return null;
   const lang = detectLanguage(prose);
   if (!lang || lang === target || allowed.has(lang)) return null;
-  const chars = targetChars(target);
-  if (!chars) return null;
-  const own = findAll(new RegExp(`[${chars}]`), prose).length;
-  if (own * 100 >= lets.length * 15) return null;
-  return lang;
+  const sLang = LANG_SCRIPT[lang] ?? "latin";
+  const sTarget = LANG_SCRIPT[target] ?? "latin";
+  const need = minLetters < 30 ? 2 : 3;
+  if (target === "ja" && lang === "zh") {
+    return findAll(KANA_RE, prose).length * 100 >= lets.length * 5 ? null : "zh";
+  }
+  if (sLang !== sTarget) {
+    const chars = targetChars(target);
+    if (!chars) return null;
+    const own = findAll(new RegExp(`[${chars}]`), prose).length;
+    if (own * 100 >= lets.length * 15) return null;
+    return lang;
+  }
+  if (sTarget === "latin") {
+    const scores = latinScores(prose);
+    return (scores[lang] || 0) >= need && (scores[lang] || 0) >= (scores[target] || 0) * 2 + 1 ? lang : null;
+  }
+  if (sTarget === "cyrillic") {
+    const [, distinct, scores] = cyrillicInfo(prose);
+    if (distinct) return lang;
+    return (scores[lang] || 0) >= need && (scores[lang] || 0) >= (scores[target] || 0) * 2 + 1 ? lang : null;
+  }
+  if (sTarget === "arabic" || sTarget === "devanagari") {
+    if (lang !== "ar" && lang !== "hi") return lang;
+    return lets.length >= Math.max(60, minLetters) ? lang : null;
+  }
+  return null;
 }
 
-function wholeLines(lines, target) {
+function wholeLines(lines, target, lang = "") {
   const own = new RegExp(`[${targetChars(target)}]`);
-  return proseIndexes(lines).filter((i) => letters(lines[i].replace(INLINE_CODE, " ")).filter((c) => !own.test(c)).length >= 3);
+  const sameScript = LANG_SCRIPT[lang] === LANG_SCRIPT[target] || (target === "ja" && lang === "zh");
+  return proseIndexes(lines).filter((i) => {
+    const rawLine = lines[i].endsWith("\r") ? lines[i].slice(0, -1) : lines[i];
+    const body = rawLine.replace(INLINE_CODE, " ");
+    const lets = letters(body);
+    if (!sameScript) return lets.filter((c) => !own.test(c)).length >= 3;
+    if (target === "ja" && lang === "zh") return lets.length >= 3 && findAll(KANA_RE, body).length * 10 < lets.length;
+    return lets.length >= 3;
+  });
 }
 
 async function wholeRewrite(text, target, allowed, userText, rewriter, lang, hits, limit) {
   const lines = text.split("\n");
   const own = new RegExp(`[${targetChars(target)}]`);
-  let idxs = wholeLines(lines, target);
+  const sameScript = LANG_SCRIPT[lang] === LANG_SCRIPT[target] || (target === "ja" && lang === "zh");
+  let idxs = wholeLines(lines, target, lang);
   if (!idxs.length) return text;
-  hits.push([`whole-${rewriter ? "rewrite" : "mark"}`, lang, head(strip(lines[idxs[0]]), 60)]);
+  const firstOrig = lines[idxs[0]].endsWith("\r") ? lines[idxs[0]].slice(0, -1) : lines[idxs[0]];
+  hits.push([`whole-${rewriter ? "rewrite" : "mark"}`, lang, head(strip(firstOrig), 60)]);
   if (!rewriter) return text;
   idxs = idxs.slice(0, limit);
+  const origBodies = idxs.map((i) => (lines[i].endsWith("\r") ? lines[i].slice(0, -1) : lines[i]));
   let got;
   try {
-    got = (await rewriter(idxs.map((i) => lines[i]), target, allowed, userText)) || [];
+    got = (await rewriter(origBodies, target, allowed, userText)) || [];
   } catch (exc) {
-    console.warn(`pure-language: whole-answer rewrite failed: ${exc}`);
+    if (typeof process !== "undefined" && process.env?.PURE_LANGUAGE_DEBUG) {
+      console.error("[pure-language] whole-answer rewrite failed:", exc);
+    }
     return text;
   }
   idxs.forEach((i, k) => {
+    const origBody = origBodies[k];
     const gl = got[k];
-    if (gl && strip(gl) && structureOk(lines[i], gl) && own.test(gl)) {
-      hits.push(["rewritten", head(strip(lines[i]), 60), head(strip(gl), 60)]);
-      lines[i] = gl;
+    if (!gl || !strip(gl) || !structureOk(origBody, gl)) return;
+    let ok = false;
+    if (!sameScript) ok = own.test(gl);
+    else if (target === "ja" && lang === "zh") {
+      ok = strip(gl) !== strip(origBody) && (KANA_RE.test(gl) || !wrongLanguage(gl, target, allowed, 12));
+    } else {
+      ok = strip(gl) !== strip(origBody) && !wrongLanguage(gl, target, allowed, 12);
+    }
+    if (ok) {
+      const cr = lines[i].endsWith("\r") ? "\r" : "";
+      hits.push(["rewritten", head(strip(origBody), 60), head(strip(gl), 60)]);
+      lines[i] = gl + cr;
     }
   });
   return lines.join("\n");
 }
 
 function sentences(line) {
+  const codes = findAll(INLINE_CODE, line).map((m) => [m.index, m.index + m[0].length]);
   const out = [];
   let start = 0;
-  let ticks = 0;
-  for (let k = 0; k < line.length; k++) {
+  let ci = 0;
+  const n = line.length;
+  for (let k = 0; k < n; k++) {
+    while (ci < codes.length && codes[ci][1] <= k) ci++;
+    if (ci < codes.length && codes[ci][0] <= k && k < codes[ci][1]) continue;
     const ch = line[k];
-    if (ch === "`") ticks++;
-    else if (".!?。！？".includes(ch) && ticks % 2 === 0 && k + 1 < line.length && line[k + 1] === " ") {
+    if (".!?".includes(ch) && k + 1 < n && line[k + 1] === " ") {
       let end = k + 1;
-      while (end < line.length && line[end] === " ") end++;
+      while (end < n && line[end] === " ") end++;
+      out.push([start, k + 1]);
+      start = end;
+    } else if ("。！？".includes(ch) && k + 1 < n && !"」』”）)]\"'".includes(line[k + 1])) {
+      let end = k + 1;
+      while (end < n && line[end] === " ") end++;
       out.push([start, k + 1]);
       start = end;
     }
   }
-  if (start < line.length) out.push([start, line.length]);
+  if (start < n) out.push([start, n]);
   return out;
 }
 
@@ -894,27 +1121,38 @@ function prepare(opts) {
     context: userText + "\n" + (opts.context ?? ""),
     maxLines: Math.max(1, Math.trunc(opts.maxLines ?? 20)),
     localFirst: Boolean(opts.localFirst),
+    hide: Boolean(opts.hide),
   };
 }
 
 function firstPass(text, o, final, needs = (r) => r.unresolved) {
-  const kw = { target: o.target, allowed: o.allowed, userText: o.userText, context: o.context };
-  const parts = text.split(CODE_RE);
+  const kw = { target: o.target, allowed: o.allowed, userText: o.userText, context: o.context, hide: o.hide };
+  const parts = splitCodeBlocks(text);
   const codeTerms = new Set();
-  for (let i = 1; i < parts.length; i += 2) for (const m of findAll(/[A-Za-z]{2,}/, parts[i] ?? "")) codeTerms.add(m[0].toLowerCase());
+  for (let i = 1; i < parts.length; i += 2) {
+    for (const m of findAll(/[A-Za-z]{2,}/, parts[i] ?? "")) codeTerms.add(m[0].toLowerCase());
+  }
+  for (let i = 0; i < parts.length; i += 2) {
+    for (const ic of findAll(INLINE_CODE, parts[i] ?? "")) {
+      for (const m of findAll(/[A-Za-z]{2,}/, ic[0])) codeTerms.add(m[0].toLowerCase());
+    }
+  }
   const exempt = new Set([...o.userWords, ...codeTerms]);
   const hits = [];
   const pending = [];
   const splitParts = new Map();
   for (let i = 0; i < parts.length; i += 2) {
     const lines = parts[i].split("\n");
-    const tech = technicalLines(lines);
+    const bodies = lines.map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+    const tech = technicalLines(bodies);
     lines.forEach((line, j) => {
       if (tech.has(j)) return;
-      const r = cleanLine(line, exempt, o.userCjk, final, kw);
+      const cr = line.endsWith("\r") ? "\r" : "";
+      const body = cr ? line.slice(0, -1) : line;
+      const r = cleanLine(body, exempt, o.userCjk, final, kw);
       hits.push(...r.hits);
-      if (needs(r)) pending.push([i, j, line]);
-      lines[j] = r.text;
+      if (needs(r)) pending.push([i, j, body, cr]);
+      lines[j] = r.text + cr;
     });
     splitParts.set(i, lines);
   }
@@ -928,7 +1166,7 @@ const join_ = (st) => {
 
 /** Full cleaning. ``opts.rewriter(lines, target, allowed, sample)`` may be async. */
 // private-use placeholder put after a leak that stays unfixed; turned into ⚠ or dropped
-const MK = "\uE0A0";
+const MK = "\uE000";
 const unmark = (text, mark) => text.split(MK).join(mark ? "⚠" : "");
 
 export async function clean(text, opts = {}) {
@@ -944,7 +1182,7 @@ export async function clean(text, opts = {}) {
   // With a rewriter every leaking line goes to the model; word tables and Hanja readings
   // can read awkwardly, so they are only the fallback (opts.localFirst restores rules first).
   const modelAll = Boolean(rewrite && rewriter && !o.localFirst);
-  const needs = modelAll ? (r) => r.unresolved || r.hits.length > 0 : (r) => r.unresolved;
+  const needs = modelAll ? (r) => r.unresolved || r.hits.some((h) => h[0] !== "cjk-gloss") : (r) => r.unresolved;
   const st = firstPass(text, o, !rewrite, needs);
   const { kw, exempt, hits, pending, splitParts } = st;
   if (pending.length) {
@@ -952,7 +1190,7 @@ export async function clean(text, opts = {}) {
     const ck = (u) => `${o.target}\u0000${allowedKey}\u0000${u}`;
     const plans = pending.map(([, , orig]) => {
       const units = [];
-      if (cpLen(orig) > 80) {
+      if (cpLen(orig) > 80 && !lstrip(orig).startsWith("|")) {
         for (const [a, b] of sentences(orig)) {
           if (needs(cleanLine(orig.slice(a, b), exempt, o.userCjk, false, kw))) units.push([a, b]);
         }
@@ -969,7 +1207,9 @@ export async function clean(text, opts = {}) {
       try {
         got = (await rewriter(todo, o.target, o.allowed, o.userText)) || [];
       } catch (exc) {
-        console.warn(`pure-language: rewriter failed: ${exc}`);
+        if (typeof process !== "undefined" && process.env?.PURE_LANGUAGE_DEBUG) {
+          console.error("[pure-language] rewriter failed:", exc);
+        }
       }
       todo.forEach((u, k) => {
         if (k < got.length && structureOk(u, got[k])) {
@@ -978,7 +1218,7 @@ export async function clean(text, opts = {}) {
         }
       });
     }
-    pending.forEach(([i, j, orig], k) => {
+    pending.forEach(([i, j, orig, cr], k) => {
       const cand = [];
       let pos = 0;
       let used = 0;
@@ -986,7 +1226,7 @@ export async function clean(text, opts = {}) {
         let gl = REWRITE_CACHE.get(ck(orig.slice(a, b)));
         cand.push(orig.slice(pos, a));
         gl = gl && strip(gl) ? (a === 0 && b === orig.length ? gl : strip(gl)) : null;
-        if (gl !== null && !cleanLine(gl, exempt, o.userCjk, true, kw).hits.some((h) => h[0].endsWith("mark"))) {
+        if (gl !== null && gl !== orig.slice(a, b) && !cleanLine(gl, exempt, o.userCjk, true, kw).hits.some((h) => h[0].endsWith("mark"))) {
           cand.push(gl);
           used++;
         } else cand.push(orig.slice(a, b));
@@ -996,7 +1236,7 @@ export async function clean(text, opts = {}) {
       const fixed = cleanLine(cand.join(""), exempt, o.userCjk, true, kw);
       if (used) hits.push(["rewritten", head(strip(orig), 60), head(strip(fixed.text), 60)]);
       hits.push(...fixed.hits.filter((h) => h[0].endsWith("mark") || h[0].endsWith("read")));
-      splitParts.get(i)[j] = fixed.text;
+      splitParts.get(i)[j] = fixed.text + cr;
     });
   }
   // what neither the model nor the rules could fix: left as written, or flagged with ⚠
@@ -1012,7 +1252,7 @@ export function cleanLocal(text, opts = {}, final = true) {
   const o = prepare(opts);
   const lang = wrongLanguage(text, o.target, o.allowed);
   if (lang) {
-    const idxs = wholeLines(text.split("\n"), o.target);
+    const idxs = wholeLines(text.split("\n"), o.target, lang);
     return { text, hits: idxs.length ? [["whole-mark", lang, head(strip(text.split("\n")[idxs[0]]), 60)]] : [], unresolved: idxs.length > 0, whole: lang };
   }
   const st = firstPass(text, o, final);
@@ -1038,9 +1278,13 @@ const ONCE_RE = /이번(?:만|에는|엔)|이 질문(?:만|에는|은)|just (?:t
 /** Decide { target, allowed, skip } for this turn; ``memo`` persists between turns. */
 function shortLatin(msg, rest) {
   const own = rest ? msg.split(rest).join("") : msg;
-  const words = own.match(/[A-Za-zÀ-ÿĀ-ž']+/g) || [];
+  const words = own.match(/[A-Za-z\u00C0-\u024F\u1E00-\u1EFF']+/g) || [];
   return words.length <= 3 && words.reduce((n, w) => n + w.length, 0) < 25 &&
-    ![...own].some((ch) => /\p{L}/u.test(ch) && ch.codePointAt(0) > 0x24f);
+    ![...own].some((ch) => {
+      if (!/\p{L}/u.test(ch)) return false;
+      const cp = ch.codePointAt(0);
+      return !(cp <= 0x24f || (cp >= 0x1e00 && cp <= 0x1eff));
+    });
 }
 
 export function resolveTurn(memo, sessionId, msg, def = "en") {
@@ -1050,9 +1294,10 @@ export function resolveTurn(memo, sessionId, msg, def = "en") {
   const sticky = memo.sticky;
   const last = memo.last;
   msg = stripHostNotes(msg);
-  const full = findCmd(FULL_CMD, msg, true);
+  const prose = stripNoise(msg);
+  const full = findCmd(FULL_CMD, prose, true);
   if (full.length && !ONCE_RE.test(msg)) sticky[key] = full[full.length - 1];
-  const part = set(findCmd(PART_CMD, msg));
+  const part = set(findCmd(PART_CMD, prose, false, true));
   const once = full.length > 0 && ONCE_RE.test(msg);
   if (once) delete sticky[key];
   let [inst, rest] = instructionLanguage(msg);
@@ -1061,7 +1306,7 @@ export function resolveTurn(memo, sessionId, msg, def = "en") {
   const target = full.length ? full[full.length - 1] : sticky[key] || inst || last[key] || def;
   if (!once) last[key] = target;
   const allowed = new Set([target, ...part]);
-  let t = stripTechnical(rest.replace(CODE_RE, " "));
+  let t = stripTechnical(stripCode(rest));
   t = t.replace(URL_OR_PATH, " ");
   const c = scriptCounts(t);
   if (c.ko >= 6) allowed.add("ko");

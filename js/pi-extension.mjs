@@ -11,7 +11,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { loadSettings } from "./settings.mjs";
-import { Turns, toolText, makeRewriter, cleanAnswer, feedback, worthAsking, debug, displayText } from "./common.mjs";
+import { Turns, toolText, makeRewriter, parseLines, cleanAnswer, feedback, worthAsking, debug, displayText } from "./common.mjs";
 
 // The hosts resolve their own packages only for literal import specifiers, so each
 // name is spelled out (a loop over a list of names fails to resolve).
@@ -44,11 +44,12 @@ async function loadAi() {
   return aiModule;
 }
 
-function agentDirs() {
+export function _agentDirs(isOmp = false) {
   const home = homedir();
-  const dirs = [];
+  const dirs = isOmp
+    ? [join(home, ".pi", "agent"), join(home, ".omp", "agent")]
+    : [join(home, ".omp", "agent"), join(home, ".pi", "agent")];
   if (process.env.PI_CODING_AGENT_DIR) dirs.push(process.env.PI_CODING_AGENT_DIR);
-  dirs.push(join(home, ".omp", "agent"), join(home, ".pi", "agent"));
   return dirs;
 }
 
@@ -90,11 +91,23 @@ async function authFor(ctx, model, session) {
   const reg = ctx.modelRegistry;
   if (!reg) return {};
   if (typeof reg.getProviderAuth === "function") {
-    const a = await reg.getProviderAuth(model.provider);
-    return { apiKey: a?.apiKey, headers: a?.headers };
+    try {
+      const a = await reg.getProviderAuth(model.provider);
+      if (a?.apiKey || a?.headers) return { apiKey: a?.apiKey, headers: a?.headers };
+    } catch { /* try next */ }
   }
-  if (typeof reg.getApiKey === "function") return { apiKey: await reg.getApiKey(model, session) };
-  if (typeof reg.getApiKeyForProvider === "function") return { apiKey: await reg.getApiKeyForProvider(model.provider) };
+  if (typeof reg.getApiKey === "function") {
+    try {
+      const apiKey = await reg.getApiKey(model, session);
+      if (apiKey) return { apiKey };
+    } catch { /* try next */ }
+  }
+  if (typeof reg.getApiKeyForProvider === "function") {
+    try {
+      const apiKey = await reg.getApiKeyForProvider(model.provider);
+      if (apiKey) return { apiKey };
+    } catch { /* try next */ }
+  }
   return {};
 }
 
@@ -116,7 +129,9 @@ async function completeWith(ctx, model, session, system, user, maxTokens, signal
     systemPrompt: system,
     messages: [{ role: "user", content: user, timestamp: Date.now() }],
   };
-  const opts = { ...auth, maxTokens, signal };
+  let budget = model?.reasoning ? Math.max(maxTokens, 1024) : maxTokens;
+  if (typeof model?.maxTokens === "number" && model.maxTokens > 0) budget = Math.min(budget, model.maxTokens);
+  const opts = { ...auth, maxTokens: budget, signal, disableReasoning: true, ...(model?.reasoning ? {} : { temperature: 0 }) };
   let res;
   const ai = await loadAi();
   if (ai) {
@@ -129,46 +144,56 @@ async function completeWith(ctx, model, session, system, user, maxTokens, signal
     res = await finalMessage(await provider.streamSimple(model, context, opts));
   }
   if (res?.stopReason === "error" || res?.stopReason === "aborted") throw new Error(res.errorMessage || res.stopReason);
-  return textOf(res);
+  const out = textOf(res);
+  if (res?.stopReason === "length" && !out.trim()) throw new Error("rewrite hit maxTokens before output");
+  return out;
 }
 
 function rewriterFor(ctx, cfg, session) {
-  return makeRewriter(async (system, user, maxTokens, signal) => {
+  return makeRewriter(async (system, user, maxTokens, signal, count) => {
     const models = candidateModels(ctx, cfg.rewrite_model);
     if (!models.length) throw new Error("no model selected");
     let last;
+    let badText;
     for (const model of models) {
       if (signal?.aborted) break;
       try {
-        return await completeWith(ctx, model, session, system, user, maxTokens, signal);
+        const text = await completeWith(ctx, model, session, system, user, maxTokens, signal);
+        if (parseLines(text, count)) return text;
+        badText = text;
+        debug("rewrite with", `${model.provider}/${model.id}`, "returned invalid JSON; trying next model");
       } catch (exc) {
         last = exc;
         debug("rewrite with", `${model.provider}/${model.id}`, "failed:", exc && exc.message ? exc.message : exc);
       }
     }
+    if (badText !== undefined) return badText;
     throw last || new Error("rewrite timed out");
   }, cfg);
 }
 
 export default function pureLanguage(pi) {
   const turns = new Turns();
-  let cfg = loadSettings(agentDirs().map((d) => join(d, "pure-language.json")));
   let ompRewrites = false; // set once Oh My Pi's assistant_message fires
+  const isOmp = () => typeof pi.registerAssistantTextRenderer === "function" || ompRewrites;
+  const loadCfg = () => loadSettings(_agentDirs(isOmp()).map((d) => join(d, "pure-language.json")));
+  let cfg = loadCfg();
   let current = null;      // the turn being answered (renderers get no session context)
 
   // Oh My Pi: display-only renderer, also called on every streaming frame, so leaked words
   // never appear on screen (needs the extensionRenderers.assistantText setting).
   if (typeof pi.registerAssistantTextRenderer === "function") {
-    const memo = { text: null, out: null };
-    pi.registerAssistantTextRenderer(({ text }) => {
-      if (!current || typeof text !== "string" || !text) return undefined;
-      if (memo.text === text) return memo.out;
+    const memo = { turn: null, text: null, out: null };
+    pi.registerAssistantTextRenderer(({ text, streaming }) => {
+      if (!streaming || !current || typeof text !== "string" || !text) return undefined;
+      if (memo.turn === current && memo.text === text) return memo.out;
       let out;
       try {
         out = displayText(text, current, cfg);
       } catch {
         out = text;
       }
+      memo.turn = current;
       memo.text = text;
       memo.out = out === text ? undefined : out;
       return memo.out;
@@ -177,19 +202,22 @@ export default function pureLanguage(pi) {
 
   pi.on("before_agent_start", async (event, ctx) => {
     if (event.messageType === "custom" || event.reason === "revive") return;
+    const prompt = String(event.prompt || "");
     // our own restatement request comes back as the next prompt: keep the turn's language
-    if (String(event.prompt || "").trimStart().startsWith("[pure-language]")) return;
-    cfg = loadSettings(agentDirs().map((d) => join(d, "pure-language.json")));
-    const guard = turns.start(sessionOf(ctx), event.prompt || "", cfg);
-    const t = turns.get(sessionOf(ctx));
-    current = t;
+    if (prompt.trimStart().startsWith("[pure-language]")) return;
+    const session = sessionOf(ctx);
+    if (!prompt.trim() && turns.get(session)) return;
+    cfg = loadCfg();
+    const guard = turns.start(session, prompt, cfg);
+    const t = turns.get(session);
+    if (ctx?.hasUI !== false) current = t;
     debug("before_agent_start", t.target, [...t.allowed].join(","), guard ? "guard" : "skip");
     if (!guard) return;
     return { message: { customType: "pure-language", content: guard, display: false } };
   });
 
   pi.on("tool_result", async (event, ctx) => {
-    turns.addTool(sessionOf(ctx), toolText(event.content).join("\n"));
+    turns.addTool(sessionOf(ctx), toolText([event.content, event.details, event.result]).join("\n"));
   });
 
   async function fix(message, ctx) {
@@ -200,11 +228,12 @@ export default function pureLanguage(pi) {
     const rewriter = rewriterFor(ctx, cfg, session);
     let changed = false;
     const content = [];
+    const unresolved = [];
     for (const block of message.content) {
       if (block && block.type === "text" && typeof block.text === "string" && block.text.trim()) {
         const r = await cleanAnswer(block.text, turn, cfg, rewriter);
         if (r.hits.length) turn.leaked = true;
-        if (r.left.length) turn.unresolved.push(...r.left);
+        if (r.left.length) unresolved.push(...r.left);
         if (r.text !== block.text) {
           changed = true;
           content.push({ ...block, text: r.text });
@@ -213,6 +242,9 @@ export default function pureLanguage(pi) {
       }
       content.push(block);
     }
+    turn.unresolved = message.content.some((b) => b && (b.type === "toolCall" || b.type === "tool_use"))
+      ? []
+      : unresolved;
     debug("assistant message", `changed=${changed}`, `left=${turn.unresolved.length}`);
     return changed ? content : null;
   }

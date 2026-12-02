@@ -11,6 +11,7 @@ export class Turns {
   constructor(limit = 200) {
     this.memo = { sticky: {}, last: {} };
     this.turns = new Map();
+    this.userWords = new Map();
     this.limit = limit;
   }
 
@@ -20,14 +21,26 @@ export class Turns {
     const msg = message || "";
     const { target, allowed, skip } = E.resolveTurn(this.memo, key, msg, cfg.default_language);
     const prev = this.turns.get(key);
-    const tok = E.userTokens(msg);
+    const cleanMsg = E.stripHostNotes(msg);
+    const tok = E.userTokens(cleanMsg);
+    let seen = this.userWords.get(key);
+    if (!seen) seen = new Set();
+    else this.userWords.delete(key);
+    this.userWords.set(key, seen);
+    if (seen.size < 2000) {
+      for (const w of tok.userWords) {
+        seen.add(w);
+        if (seen.size >= 2000) break;
+      }
+    }
     const turn = {
-      target, allowed, skip, text: msg.slice(0, 4000), userWords: tok.userWords, userCjk: tok.userCjk,
+      target, allowed, skip, text: cleanMsg.slice(0, 4000), userWords: new Set(seen), userCjk: tok.userCjk,
       tools: [], leaked: false, asked: false, unresolved: [],
     };
     this.turns.delete(key);
     this.turns.set(key, turn);
     while (this.turns.size > this.limit) this.turns.delete(this.turns.keys().next().value);
+    while (this.userWords.size > this.limit) this.userWords.delete(this.userWords.keys().next().value);
     if (skip) return "";
     const req = E.requestedLanguages(msg);
     return E.guardFor(target, new Set([target, ...req]), Boolean(prev && prev.leaked));
@@ -86,10 +99,12 @@ export function parseLines(text, n) {
 
 /** Build the rewriter the engine expects from a plain "complete(system, user, maxTokens, signal)". */
 let pausedUntil = 0; // after a failed or slow rewrite, skip model calls for a while
+let badReplies = 0;
 
 /** Tests only. */
 export function _resetPause() {
   pausedUntil = 0;
+  badReplies = 0;
 }
 
 export function makeRewriter(complete, cfg) {
@@ -100,17 +115,23 @@ export function makeRewriter(complete, cfg) {
     const user = E.numberLines(lines);
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), cfg.timeout * 1000);
+    let text;
     try {
-      const text = await complete(system, user, E.rewriteMaxTokens(lines) + 32, ac.signal);
-      const got = parseLines(text, lines.length);
-      if (!got) throw new Error("rewrite reply was not the expected JSON");
-      return got;
+      text = await complete(system, user, E.rewriteMaxTokens(lines) + 32, ac.signal, lines.length);
     } catch (exc) {
       pausedUntil = Date.now() + 600_000;
       throw exc;
     } finally {
       clearTimeout(timer);
     }
+    const got = parseLines(text, lines.length);
+    if (!got) {
+      badReplies++;
+      if (badReplies >= 2) pausedUntil = Date.now() + 600_000;
+      throw new Error("rewrite reply was not the expected JSON");
+    }
+    badReplies = 0;
+    return got;
   };
 }
 
@@ -167,28 +188,36 @@ export const unresolvedHits = (hits) => hits.filter((h) => /(?:mark|rewrite)$/.t
  * hits are returned so the adapter can ask the model to restate.
  */
 export async function cleanAnswer(text, turn, cfg, rewriter) {
-  const opts = { ...engineOpts(turn, cfg), localFirst: cfg.local_fix === "first" };
+  const opts = { ...engineOpts(turn, cfg), localFirst: cfg.local_fix === "first", mark: Boolean(cfg.mark) };
   const local = E.cleanLocal(text, opts, false);
-  if (!local.hits.length) return { text, hits: [], left: [] };
-  const useModel = cfg.rewrite && rewriter && (cfg.local_fix !== "first" || local.unresolved);
-  if (!useModel) return { text: local.text, hits: local.hits, left: unresolvedHits(local.hits) };
+  if (!local.hits.length) return { text: local.text, hits: [], left: [] };
+  const needsModel = cfg.local_fix !== "first"
+    ? local.unresolved || local.hits.some((h) => h[0] !== "cjk-gloss")
+    : local.unresolved;
+  const useModel = cfg.rewrite && rewriter && needsModel;
+  if (!useModel) {
+    const out = cfg.mark ? E.cleanLocal(text, opts, true).text : local.text;
+    return { text: out, hits: local.hits, left: unresolvedHits(local.hits) };
+  }
   let failed = false;
   const guarded = async (...a) => {
     try {
       return await rewriter(...a);
     } catch (exc) {
       failed = true;
-      console.warn(`pure-language: rewrite failed: ${exc && exc.message ? exc.message : exc}`);
+      debug("rewrite failed:", exc && exc.message ? exc.message : exc);
       return [];
     }
   };
-  const r = await E.clean(text, { ...opts, rewriter: guarded });
+  const r = await E.clean(text, { ...opts, rewriter: guarded, mark: false });
   if (failed || E.wrongLanguage(r.text, turn.target, turn.allowed)) {
     // nothing usable came back: rule fixes only
-    return { text: local.text, hits: local.hits, left: unresolvedHits(local.hits) };
+    const out = cfg.mark ? E.cleanLocal(text, opts, true).text : local.text;
+    return { text: out, hits: local.hits, left: unresolvedHits(local.hits) };
   }
-  const again = E.cleanLocal(r.text.replace(/⚠/g, ""), opts, false);
-  return { text: again.text, hits: r.hits, left: unresolvedHits(again.hits) };
+  const again = E.cleanLocal(r.text, opts, false);
+  const out = cfg.mark ? E.cleanLocal(r.text, opts, true).text : again.text;
+  return { text: out, hits: r.hits, left: unresolvedHits(again.hits) };
 }
 
 /**
@@ -198,11 +227,20 @@ export async function cleanAnswer(text, turn, cfg, rewriter) {
  */
 export function displayText(text, turn, cfg) {
   if (!turn || turn.skip || !text) return text;
-  const r = E.cleanLocal(text, engineOpts(turn, cfg), false);
-  if (!r.hits.length) return text;
-  let out = r.text;
-  const words = [...new Set(unresolvedHits(r.hits).filter((h) => !String(h[0]).startsWith("whole")).map((h) => String(h[1])))]
-    .filter((w) => w.trim()).sort((a, b) => b.length - a.length);
-  for (const w of words) out = out.split(w).join("…");
-  return out;
+  const opts = { ...engineOpts(turn, cfg), hide: true };
+  const parts = E.splitCodeBlocks(text);
+  if (parts.length % 2 === 1) {
+    const last = parts[parts.length - 1];
+    const nl = last.lastIndexOf("\n");
+    const lastLine = last.slice(nl + 1);
+    const sanitized = lastLine.replace(E.INLINE_CODE, (m) => " ".repeat(m.length));
+    const stray = sanitized.indexOf("`");
+    if (stray >= 0) {
+      const cut = text.length - lastLine.length + stray;
+      const prefix = text.slice(0, cut);
+      const suffix = text.slice(cut);
+      return (prefix ? E.cleanLocal(prefix, opts, true).text : "") + suffix;
+    }
+  }
+  return E.cleanLocal(text, opts, true).text;
 }

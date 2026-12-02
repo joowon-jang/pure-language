@@ -399,6 +399,34 @@ class TechnicalContext(unittest.TestCase):
         ans = "출력은 \"Reading initial command 'lm m vgk*; q'\" 한 줄뿐입니다."
         self.assertIsNone(H._on_transform(response_text=ans, session_id="t", turn_id="Q1"))
 
+    def test_quoted_commit_and_bullet_output_exempt(self):
+        git_out = "cf75bfb 2026-11-28 feat(runtimes,downloads): pause engine downloads and add clear-all\nAccess is denied."
+        for ans in (
+            "- `모두 지우기`는 커밋 `cf75bfb`(2026-11-28, \"feat(runtimes,downloads): pause engine downloads and add clear-all\")로 들어왔고, 현재 HEAD(`main`)에 포함돼 있습니다.",
+            "- `모두 지우기`는 커밋 `cf75bfb`(2026-11-28, feat(runtimes,downloads): pause engine downloads and add clear-all)로 들어왔습니다.",
+            "- Access is denied. 입니다.",
+        ):
+            out, hits = E.clean(ans, set(), set(), rewrite=False, target="ko", allowed={"ko"},
+                                user_text="확인해줘", context=git_out, mark=True)
+            self.assertEqual((out, hits), (ans, []), ans)
+        # short words lifted from tool output are still caught
+        _, short_hits = E.clean("이건 downloads를 봅니다.", set(), set(), rewrite=False, target="ko",
+                                allowed={"ko"}, user_text="확인해줘", context=git_out)
+        self.assertEqual([h[1] for h in short_hits], ["downloads"])
+
+    def test_phrase_does_not_duplicate_contained_words(self):
+        out, hits = E.clean("pause engine downloads and add clear-all 입니다.", set(), set(),
+                            rewrite=False, target="ko", allowed={"ko"}, mark=True)
+        self.assertEqual([h[1] for h in hits], ["pause engine downloads and add clear-all"])
+        self.assertEqual(out, "pause engine downloads and add clear-all⚠ 입니다.")
+
+    def test_verbatim_spans_linear_on_long_comma_line(self):
+        long_line = "접두어 " + ", ".join(["word"] * 4000) + " 끝."
+        start = time.perf_counter()
+        spans = E._verbatim_spans(long_line, "ko", "unrelated tool output")
+        self.assertLess(time.perf_counter() - start, 0.1)
+        self.assertEqual(spans, [])
+
 
 WPR = ("PS C:\\Windows\\System32> wpr -status\r\n\r\nMicrosoft Windows Performance Recorder Version 10.0.26100 "
        "(CoreSystem)\r\nCopyright (c) 2024 Microsoft Corporation. All rights reserved.\r\n\r\n"
@@ -506,7 +534,7 @@ class WovenIn(unittest.TestCase):
 
     def test_quotes_stay(self):
         line = "판례는 `始期付解約権留保付労働契約`으로 봅니다. 「お忙しいところ」 같은 표현"
-        self.assertEqual(self.c(line, self.JA), (line.replace("「", '"').replace("」", '"'), []))
+        self.assertEqual(self.c(line, self.JA), (line, []))
 
     def test_standalone_prose_word(self):
         out, hits = self.c(" legally 다음을 순서대로 검토할 수 있습니다.", frozenset({"ko"}))
@@ -586,7 +614,8 @@ class CliHooks(unittest.TestCase):
                                                  "last_assistant_message": "보통 두 번입니다."}, env))
         out = self.run_hook("stop", {"session_id": "c1", "stop_hook_active": False,
                                      "last_assistant_message": "보통 one week 걸리고 中小企業 기준이며 tricky한 부분과 salary 협의가 있습니다."}, env)
-        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(out["decision"], "block")
+        ctx = out["reason"]
         self.assertIn("Korean", ctx)
         self.assertIn("one week", ctx)
         self.assertIsNone(self.run_hook("stop", {"session_id": "c1", "stop_hook_active": True,
@@ -632,7 +661,8 @@ class CliHooks(unittest.TestCase):
         self.run_hook("prompt", {"session_id": "c4", "prompt": WPR}, env)
         out = self.run_hook("stop", {"session_id": "c4", "stop_hook_active": False,
                                      "last_assistant_message": EN_ANSWER}, env)
-        self.assertIn("written in English", out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("written in English", out["reason"])
 
     def test_sticky_across_processes(self):
         env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home}
@@ -741,6 +771,233 @@ class NotACommand(unittest.TestCase):
     def test_own_rule_line_ignored(self):
         msg = "계속\n\n[Output rule] Write this entire answer in English only."
         self.assertEqual(E.resolve_turn({}, "s", msg, default="en")[0], "ko")
+
+    def test_inline_code_stays_in_rewriter_line_and_spaces_survive(self):
+        sent = []
+
+        def rw(lines, *a):
+            sent.extend(lines)
+            return [l.replace("tricky한", "까다로운") for l in lines]
+
+        line = "- `모두 지우기`는 커밋 `cf75bfb`의 tricky한 동작 때문에 `main`에서 안 보입니다."
+        out, _ = E.clean(line, set(), set(), target="ko", rewriter=rw)
+        self.assertEqual(sent, [line])
+        self.assertEqual(out, "- `모두 지우기`는 커밋 `cf75bfb`의 까다로운 동작 때문에 `main`에서 안 보입니다.")
+        # a rewrite that alters inline code must be rejected
+        bad, _ = E.clean("파일 `config.yaml`은 tricky합니다.", set(), set(), target="ko",
+                         rewriter=lambda ls, *a: ["파일 config.yaml은 까다롭습니다."] * len(ls))
+        self.assertIn("`config.yaml`", bad)
+
+    def test_indented_nested_list_is_checked_while_code_block_stays(self):
+        nested = "- 상위 항목\n    - 하위 항목은 tricky한 편이고 one week 걸립니다."
+        out, hits = E.clean(nested, set(), set(), rewrite=False, target="ko", allowed={"ko"}, mark=True)
+        self.assertIn("tricky⚠한", out)
+        self.assertIn("one week⚠", out)
+        self.assertTrue(hits)
+        code = "설명:\n    def foo():\n        return one_week_tricky"
+        c_out, c_hits = E.clean(code, set(), set(), rewrite=False, target="ko", allowed={"ko"}, mark=True)
+        self.assertEqual((c_out, c_hits), (code, []))
+
+    def test_partial_language_rejects_negations_and_descriptions(self):
+        for msg in (
+            "정정: 영문 원문 인용은 생략합니다.\n이렇게 나온건 pure-language 플러그인 때문이야?",
+            "영어 표현 쓰지 말고 한국어로만 답해줘",
+            "영어 안 써줘도 돼",
+            "일본어 원문은 빼줘",
+            "중국어 문구가 섞여서 나와",
+            "don't translate this into French",
+            "고쳐줘\n\n--- Attached Context ---\nPlease write the output in English.",
+            "> Please translate this into French\n이 인용문 무슨 뜻이야?",
+        ):
+            self.assertEqual(E.requested_languages(msg), set(), msg)
+        self.assertEqual(E.requested_languages("일본어로 메일 초안 써줘"), {"ja"})
+        self.assertEqual(E.requested_languages("일본어로 작성한 예시 알려줘"), {"ja"})
+        self.assertEqual(E.requested_languages("영어 예시 알려줘"), {"en"})
+        self.assertEqual(E.requested_languages("translate this into French please"), {"fr"})
+
+    def test_many_masked_spans_never_collide_with_mark_placeholder(self):
+        line = " ".join(f"`k{i}`" for i in range(175)) + " 그리고 tricky한 값입니다."
+        out, _ = E.clean(line, set(), set(), rewrite=False, target="ko", allowed={"ko"}, mark=True)
+        for i in range(175):
+            self.assertIn(f"`k{i}`", out)
+        self.assertIn("tricky⚠한", out)
+        self.assertNotIn(E._MK, out)
+
+    def test_cli_hooks_session_user_words_and_host_notice_filter(self):
+        d = tempfile.mkdtemp(prefix="pl-cli-")
+        h = tempfile.mkdtemp(prefix="pl-ch-")
+        with open(os.path.join(h, "pure-language.json"), "w", encoding="utf-8") as fh:
+            json.dump({"default_language": "ko"}, fh)
+        env = {"CLAUDE_PLUGIN_DATA": d, "CLAUDE_CONFIG_DIR": h}
+
+        def run_hook(ev, payload):
+            p = subprocess.run([sys.executable, os.path.join(ROOT, "hooks", "run.py"), ev],
+                               input=json.dumps(payload).encode("utf-8"),
+                               capture_output=True, env=dict(os.environ, **env), timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+            out = p.stdout.decode("utf-8").strip()
+            return json.loads(out) if out else None
+
+        run_hook("prompt", {
+            "session_id": "sw",
+            "prompt": "gufo가 왜 느리지?\n\n[System: Available skills changed in conversation]",
+        })
+        run_hook("prompt", {"session_id": "sw", "prompt": "꺼줘."})
+        # "gufo" from turn 1 stays allowed in turn 2
+        self.assertIsNone(run_hook("stop", {"session_id": "sw", "stop_hook_active": False,
+                                            "last_assistant_message": "gufo는 정상입니다."}))
+        # host-notice word "available" must NOT become exempt
+        res = run_hook("stop", {"session_id": "sw", "stop_hook_active": False,
+                                "last_assistant_message": "지금 available한 상태입니다."})
+        self.assertEqual(res["decision"], "block")
+        self.assertIn("available", res["reason"])
+
+    def test_hermes_tool_reminder_follows_dynamic_profile_setting(self):
+        H._on_pre_llm(session_id="tr", user_message="상태 확인해줘", turn_id="TR1")
+        self.assertIn("[출력 규칙]", H._on_tool_result(result="ok", session_id="tr", turn_id="TR1"))
+        H._CFG["tool_reminder"] = False
+        try:
+            self.assertIsNone(H._on_tool_result(result="ok", session_id="tr", turn_id="TR1"))
+            self.assertIsNone(H._on_interim(text="Checking the status now please wait.", session_id="tr", turn_id="TR1"))
+            self.assertIsNone(H._on_llm_request(request={"messages": [{"role": "assistant", "content": "Checking status now.", "tool_calls": [{"id": "1"}]}]}, session_id="tr", turn_id="TR1"))
+        finally:
+            H._CFG._override.pop("tool_reminder", None)
+
+
+class Regressions2(unittest.TestCase):
+    def test_crlf_and_nested_fences(self):
+        crlf = "```python\r\nx = 1\r\n```\r\n여기서 check 합니다."
+        out, hits = E.clean(crlf, rewrite=False, target="ko")
+        self.assertEqual(out, "```python\r\nx = 1\r\n```\r\n여기서 확인 합니다.")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(
+            E.strip_host_notes("한국어로 답해 줘\r\n\r\n[System: Notice\r\n- item]\r\n\r\n--- Attached Context ---\r\nEnglish attachment"),
+            "한국어로 답해 줘",
+        )
+        nested = "~~~markdown\n```python\nx = 1\n```\n~~~\n여기서 check 합니다."
+        self.assertEqual(E.clean(nested, rewrite=False, target="ko")[0], "~~~markdown\n```python\nx = 1\n```\n~~~\n여기서 확인 합니다.")
+        four = "````md\n```python\nx = 1\n```\n````\n여기서 check 합니다."
+        self.assertEqual(E.clean(four, rewrite=False, target="ko")[0], "````md\n```python\nx = 1\n```\n````\n여기서 확인 합니다.")
+
+    def test_same_script_wrong_language_and_whole_rewrite(self):
+        en_text = "Here is the complete explanation of how the parser works and what changed in the latest commit."
+        self.assertEqual(E.wrong_language(en_text, "fr"), "en")
+        zh_text = "这是关于系统架构和最新更改的完整中文说明，接下来请按以下步骤进行详细验证、全面检查和完整测试。"
+        self.assertEqual(E.wrong_language(zh_text, "ja"), "zh")
+        ru_text = "Это подробное объяснение того, как работает система и какие изменения были внесены."
+        self.assertEqual(E.wrong_language(ru_text, "uk"), "ru")
+        # Mixed/short Latin text inside French should NOT be treated as whole wrong language
+        fr_mixed = "Le rendez-vous est important, however il faut attendre la réponse."
+        self.assertIsNone(E.wrong_language(fr_mixed, "fr"))
+        out, hits = E.clean(en_text, target="fr", rewriter=lambda ls, *a: ["Voici l'explication complète de fonctionnement." for _ in ls])
+        self.assertIn("Voici", out)
+        self.assertEqual(hits[0][:2], ("whole-rewrite", "en"))
+
+    def test_allowed_ja_draft_preserves_punctuation(self):
+        ja_draft = "아래와 같이 보내세요:\nお世話になっております。ご連絡ありがとうございます、「確認」しました。"
+        out, hits = E.clean(ja_draft, rewrite=False, target="ko", allowed={"ko", "ja"})
+        self.assertEqual((out, hits), (ja_draft, []))
+
+    def test_structure_ok_and_relative_links(self):
+        self.assertTrue(E._structure_ok("- [check details](https://example.com/foo)를 확인하세요.", "- [세부 사항 확인](https://example.com/foo)를 확인하세요."))
+        self.assertTrue(E._structure_ok("자세한 내용은 https://example.com/docs에서 check하세요.", "자세한 내용은 https://example.com/docs 에서 확인하세요."))
+        self.assertFalse(E._structure_ok("[설명](docs/check.md) 참고", "[설명](docs/확인.md) 참고"))
+        self.assertTrue(E._structure_ok("[check details](docs/check.md) 참고", "[세부 설명](docs/check.md) 참고"))
+        self.assertEqual(E.clean("[설명](docs/check.md) 참고", rewrite=False, target="ko")[0], "[설명](docs/check.md) 참고")
+
+    def test_sentences_and_table_rows(self):
+        s1 = "앞에 ``foo. bar`` 코드가 있고 뒤에 충분히 긴 한국어 문장이 이어져서 80자를 넘기고 details가 있습니다."
+        self.assertEqual([s1[a:b] for a, b in E._sentences(s1)], [s1])
+        s2 = "これは最初の文です。次の文にはcheckが入っています。さらに長い日本語の文が続きます。"
+        self.assertEqual(len(E._sentences(s2)), 3)
+        sent = []
+        row = "| 항목 | " + "a " * 45 + "tricky한 설정과 one week 걸리는 긴 행입니다 |"
+        E.clean(row, target="ko", rewriter=lambda ls, *a: (sent.extend(ls), [l.replace("tricky한", "까다로운") for l in ls])[1])
+        self.assertEqual(sent, [row])
+
+    def test_gloss_records_hit_without_model_call_and_contractions(self):
+        calls = []
+        out, hits = E.clean("이것은 内定(내정)입니다.", target="ko", rewriter=lambda ls, *a: (calls.append(ls), ls)[1])
+        self.assertEqual(out, "이것은 내정입니다.")
+        self.assertEqual(calls, [])
+        self.assertEqual([h[0] for h in hits], ["cjk-gloss"])
+        self.assertEqual(E.detect_language("Aceasta și este o propoziție în limba română pentru tine."), "ro")
+        fr_out, fr_hits = E.clean("Le rendez-vous est important, you can't ignore it.", rewrite=False, target="fr", mark=True)
+        self.assertIn("can't⚠", fr_out)
+        self.assertEqual([h[1] for h in fr_hits], ["can't"])
+        noop_out, noop_hits = E.clean("오늘 tricky한 부분입니다.", target="ko", rewriter=lambda ls, *a: list(ls))
+        self.assertEqual(noop_out, "오늘 tricky한 부분입니다.")
+        self.assertEqual([h for h in noop_hits if h[0] == "rewritten"], [])
+
+    def test_settings_validation_and_inline_precedence(self):
+        d = tempfile.mkdtemp(prefix="pl-set-")
+        p = os.path.join(d, "pure-language.json")
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump({"timeout": "bad", "max_lines": 7, "rewrite": "yes", "stop_action": "invalid"}, fh)
+        cfg = S.load([p], inline={"max_lines": 12, "default_language": None, "mark": True})
+        self.assertEqual(cfg["timeout"], 15)
+        self.assertEqual(cfg["max_lines"], 12)
+        self.assertIs(cfg["rewrite"], True)
+        self.assertEqual(cfg["stop_action"], "rewrite")
+        self.assertIs(cfg["mark"], True)
+        cfg2 = S.load([], inline={"timeout": True, "max_lines": 9})
+        self.assertEqual(cfg2["timeout"], 15)
+        self.assertEqual(cfg2["max_lines"], 9)
+
+    def test_hermes_config_clean_msg_and_note_cache_scope(self):
+        class Ctx:
+            llm = None
+
+            def __init__(self, values):
+                self.values = values
+
+            def get_config(self, key, default=None):
+                return self.values.get(key, default)
+
+        d = tempfile.mkdtemp(prefix="pl-hcfg-")
+        with open(os.path.join(d, "pure-language.json"), "w", encoding="utf-8") as fh:
+            json.dump({"default_language": "ja", "mark": True}, fh)
+        saved = (H._hermes_home, H._CTX, dict(H._CFG._override))
+        try:
+            H._hermes_home = lambda: d
+            H._CFG._override.clear()
+            H._CTX = Ctx({"default_language": "fr"})
+            self.assertEqual(H._CFG["default_language"], "fr")   # inline overrides pure-language.json
+            self.assertIs(H._CFG["mark"], True)                  # unset key keeps json value
+            # Host attached context must not pollute user_cjk / text, yet remains verbatim-exempt
+            H._CTX = None
+            H._CFG["default_language"] = "ko"
+            msg = "설정 알려줘\n\n--- Attached Context ---\n📎 中小企業 note: Reading attached diagnostic line"
+            H._on_pre_llm(session_id="att", user_message=msg, turn_id="ATT1")
+            st = H._STATE[("turn", "ATT1")]
+            self.assertEqual(st["text"], "설정 알려줘")
+            self.assertNotIn("中小企業", st["user_cjk"])
+            self.assertNotIn("diagnostic", st["user"])
+            self.assertIn("Reading attached diagnostic line", st["attached"])
+            out = H._on_transform(response_text="진단은 \"Reading attached diagnostic line\" 이고 中小企業입니다.",
+                                  session_id="att", turn_id="ATT1")
+            self.assertIn("Reading attached diagnostic line", out)
+            self.assertIn("중소기업", out)
+            # _NOTE_CACHE must be scoped by allowed languages
+            saved_rw = H._rewriter
+            calls = []
+            try:
+                note = "こんにちは、確認しています。"
+                H._rewriter = lambda lines, *a: (calls.append(list(lines)), ["안녕하세요, 확인 중입니다."] * len(lines))[1]
+                H._on_pre_llm(session_id="nc", user_message="일본어로 메일 초안 써줘", turn_id="NC1")
+                self.assertIsNone(H._on_llm_request(request={"messages": [{"role": "assistant", "content": note, "tool_calls": [{"id": "1"}]}]},
+                                                    session_id="nc", turn_id="NC1"))
+                H._on_pre_llm(session_id="nc", user_message="한국어로만 정리해줘", turn_id="NC2")
+                res = H._on_llm_request(request={"messages": [{"role": "assistant", "content": note, "tool_calls": [{"id": "1"}]}]},
+                                        session_id="nc", turn_id="NC2")
+                self.assertEqual(res["request"]["messages"][0]["content"], "안녕하세요, 확인 중입니다.")
+                self.assertEqual(len(calls), 1)
+            finally:
+                H._rewriter = saved_rw
+        finally:
+            H._hermes_home, H._CTX = saved[0], saved[1]
+            H._CFG._override.clear()
+            H._CFG._override.update(saved[2])
 
 
 if __name__ == "__main__":

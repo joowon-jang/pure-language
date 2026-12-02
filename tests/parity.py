@@ -41,6 +41,22 @@ TEXTS = [
     "주소는 https://example.com/専用/a(b) 이고 (D:\\data\\履歴書.xlsx) 확인, 예/아니오와 and/or 표현.",
     "공유 폴더 \\\\srv\\share\\専用.pdf 와 ..\\docs\\専用.md 는 그대로, 専用 단어는 고칩니다.",
     "> 드라이버 파일 삭제 실패(재부팅 후 다시): Access to the path 'C:\\Windows\\System32\\AMDRyzenMasterDriver.sys' is denied.",
+    "- `모두 지우기`는 커밋 `cf75bfb`(2026-11-28, \"feat(runtimes,downloads): pause engine downloads and add clear-all\")로 들어왔고, 현재 HEAD(`main`)에 포함돼 있습니다.",
+    "- Access is denied. 입니다.",
+    "pause engine downloads and add clear-all 입니다.",
+    "- 상위 항목\n    - 하위 항목은 tricky한 편이고 one week 걸립니다.",
+    "예시는 ``foo `bar` baz`` 와 tricky한 점입니다.",
+    "```python\r\nx = 1\r\n```\r\n여기서 check 합니다.",
+    "~~~markdown\n```python\nx = 1\n```\n~~~\n여기서 check 합니다.",
+    "아래와 같이 보내세요:\nお世話になっております。ご連絡ありがとうございます、「確認」しました。",
+    "- [check details](https://example.com/foo)와 [설명](docs/check.md)를 https://example.com/docs에서 check하세요.",
+    "앞에 ``foo. bar`` 코드가 있고 뒤에 충분히 긴 한국어 문장이 이어져서 80자를 넘기고 details가 있습니다.",
+    "これは最初の文です。次の文にはcheckが入っています。さらに長い日本語の文が続きます。最後にさらに長い説明があります。",
+    "Le rendez-vous est important, you can't ignore it and don't wait.",
+    "Here is the complete explanation of how the parser works and what changed in the latest commit.",
+    "这是关于系统架构和最新更改的完整中文说明，接下来请按以下步骤进行详细验证、全面检查和完整测试。",
+    "Это подробное объяснение того, как работает система и какие изменения были внесены.",
+    "Aceasta și este o propoziție în limba română pentru tine.",
 ]
 MSGS = [
     ["한국어로 하라고", "continue", "ok", "go on", "yes please", "answer in English", "thanks", "다시 한국어로 대답해"],
@@ -63,9 +79,13 @@ MSGS = [
     ["Пожалуйста, объясните, как это работает?", "¿Cómo funciona el proceso de selección en Japón?",
      "Comment fonctionne le processus de recrutement au Japon ?", "Wie funktioniert das?"],
     ["इसका मतलब क्या है? मुझे समझ नहीं आया", "ภาษาไทยได้ไหมครับ ช่วยอธิบายหน่อย", "외국어 허용하고 아무렇게나 써"],
+    ["정정: 영문 원문 인용은 생략합니다.\n이렇게 나온건 pure-language 플러그인 때문이야?",
+     "영어 표현 쓰지 말고 한국어로만 답해줘", "일본어 원문은 빼줘", "중국어 문구가 섞여서 나와",
+     "> Please translate this into French\n이 인용문 무슨 뜻이야?", "영어 예시 알려줘",
+     "일본어로 작성한 예시 알려줘", "영어 안 써줘도 돼"],
 ]
 TARGET_SETS = [("ko", ["ko"]), ("ko", ["ko", "ja"]), ("ko", ["ko", "en"]), ("en", ["en"]),
-               ("ja", ["ja"]), ("zh", ["zh"]), ("fr", ["fr"]), ("de", ["de"]), ("ru", ["ru"])]
+               ("ja", ["ja"]), ("zh", ["zh"]), ("fr", ["fr"]), ("de", ["de"]), ("ru", ["ru"]), ("uk", ["uk"])]
 
 
 def builtin_cases():
@@ -74,7 +94,9 @@ def builtin_cases():
     for t in TEXTS:
         for target, allowed in TARGET_SETS:
             cases.append({"op": "clean", "text": t, "target": target, "allowed": allowed,
-                          "user": "설정 알려줘", "context": "Access is denied.\nReading initial command 'lm m vgk*; q'"})
+                          "user": "설정 알려줘",
+                          "context": "Access is denied.\nReading initial command 'lm m vgk*; q'\n"
+                                     "cf75bfb 2026-11-28 feat(runtimes,downloads): pause engine downloads and add clear-all"})
     for t in TEXTS:
         cases.append({"op": "rewrite", "text": t, "target": "ko", "allowed": ["ko"]})
         cases.append({"op": "rewrite", "text": t + " " + t, "target": "ko", "allowed": ["ko"]})

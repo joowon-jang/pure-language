@@ -2,6 +2,8 @@ name: pure-language
 version: "0.2.6"
 description: Keep every answer in one language - picks the target from the user's command or message (54 languages) and fixes words and characters leaking in from other languages
 author: joowon-jang
+license: MIT
+homepage: https://github.com/joowon-jang/pure-language
 requires_hermes: ">=0.23.4"
 provides_hooks:
   - pre_llm_call
@@ -11,3 +13,50 @@ provides_hooks:
   - transform_llm_output
 provides_middleware:
   - llm_request
+config_schema:
+  default_language:
+    type: str
+    default: en
+    label: Default language
+    description: Language code used when a message is too short to detect and no earlier turn exists
+  rewrite:
+    type: bool
+    default: true
+    label: Rewrite leaks
+    description: Rewrite lines that leak another language using the pure_language_rewrite auxiliary slot
+  local_fix:
+    type: str
+    choices: [fallback, first]
+    default: fallback
+    label: Local rules
+    description: "fallback: model rewrites leaking lines (rules only on failure); first: word tables and Hanja readings first"
+  hold_stream:
+    type: bool
+    default: false
+    label: Hold stream
+    description: Wait to deliver the cleaned answer whole instead of streaming raw text (restart required)
+  tool_reminder:
+    type: bool
+    default: true
+    label: Tool-result reminder
+    description: Remind the model of the answer language after tool results and show earlier off-language notes in the answer language
+  mark:
+    type: bool
+    default: false
+    label: Mark unfixed leaks
+    description: Append ⚠ after leaks that neither the model nor local rules could fix
+  timeout:
+    type: int
+    default: 15
+    label: Rewrite timeout (s)
+    description: Seconds allowed per rewrite call before falling back to local rules (5-20)
+  max_lines:
+    type: int
+    default: 20
+    label: Max lines per rewrite
+    description: Maximum number of leaking lines sent per rewrite call
+  log:
+    type: bool
+    default: false
+    label: Log leak snippets
+    description: Write short leak snippets (never whole answers) to $HERMES_HOME/logs/pure-language.log

@@ -58,7 +58,7 @@ def _load(session):
 
 def _save(session, data):
     path = _state_file(session)
-    tmp = path + ".tmp"
+    tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False)
     os.replace(tmp, path)
@@ -66,9 +66,10 @@ def _save(session, data):
     cutoff = time.time() - 7 * 86400
     for name in os.listdir(_data_dir()):
         p = os.path.join(_data_dir(), name)
-        if name.startswith("session-") and os.path.getmtime(p) < cutoff:
+        if name.startswith("session-"):
             try:
-                os.remove(p)
+                if os.path.getmtime(p) < cutoff:
+                    os.remove(p)
             except OSError:
                 pass
 
@@ -85,12 +86,13 @@ def on_prompt(data, codex):
     st = _load(session)
     memo = {"sticky": st.get("sticky", {}), "last": st.get("last", {})}
     target, allowed, skip = E.resolve_turn(memo, session, msg, default=cfg["default_language"])
-    st.update(sticky=memo["sticky"], last=memo["last"], turn={
-        "target": target, "allowed": sorted(allowed), "skip": skip, "text": msg[:4000],
-        "user": sorted({w.lower() for w in re.findall(r"[A-Za-z]{2,}", msg)})[:400],
-        "user_cjk": sorted(set(E._CJK_RE.findall(msg)) | set(E._HANGUL_RUN.findall(msg)))[:400],
+    clean_msg = E.strip_host_notes(msg)
+    words = list(dict.fromkeys([*st.get("user_words", []), *(w.lower() for w in re.findall(r"[A-Za-z]{2,}", clean_msg))]))[:2000]
+    st.update(sticky=memo["sticky"], last=memo["last"], user_words=words, turn={
+        "target": target, "allowed": sorted(allowed), "skip": skip, "text": clean_msg[:4000],
+        "user": words,
+        "user_cjk": sorted(set(E._CJK_RE.findall(clean_msg)) | set(E._HANGUL_RUN.findall(clean_msg)))[:400],
     })
-    _save(session, st)
     full = bool(st.pop("leaked", False))
     _save(session, st)
     if not skip:
@@ -181,7 +183,8 @@ def on_stop(data, codex):
     if data.get("stop_hook_active") or cfg["stop_action"] == "off":
         return _emit({}) if codex else None
     session = data.get("session_id") or "default"
-    turn = _load(session).get("turn") or {}
+    st = _load(session)
+    turn = st.get("turn") or {}
     text = data.get("last_assistant_message") or ""
     if not turn or turn.get("skip") or not text:
         return _emit({}) if codex else None
@@ -197,17 +200,13 @@ def on_stop(data, codex):
     # Asking the model to correct itself costs a whole extra turn. Do it for a reply in
     # the wrong language or several leaks; for a stray word or two, only tighten the
     # rule for the next turn.
-    st = _load(session)
     st["leaked"] = True
     _save(session, st)
     whole = any(str(h[0]).startswith("whole") for h in hits)
     if not whole and len({str(h[1]) for h in hits}) < cfg["stop_min_hits"]:
         return _emit({}) if codex else None
     msg = _feedback(target, hits)
-    if codex:
-        _emit({"decision": "block", "reason": msg})
-    else:
-        _emit({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": msg}})
+    _emit({"decision": "block", "reason": msg})
 
 
 def main():
