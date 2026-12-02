@@ -79,9 +79,22 @@ openclaw config set plugins.entries.pure-language.hooks.allowConversationAccess 
 # 오픈코드 (v2)
 opencode plugin add github:joowon-jang/pure-language
 
-# 딥시크 하네스 (dsh)
-dsh plugin --profile <프로필> add github:joowon-jang/pure-language   # 예: desktop, dsh-tui
+# 딥시크 하네스 (dsh) — CLI 프로필: tui, dsh-tui, web 등 (desktop은 Desktop 앱이나 번들 dsh 사용)
+dsh plugin --profile <프로필> add github:joowon-jang/pure-language
 ```
+
+## 업데이트
+
+| 도구 | 명령 | 참고 |
+|---|---|---|
+| **헤르메스** | `hermes plugins update pure-language` | 카탈로그 설치본은 카탈로그 핀 PR이 반영된 뒤 갱신되며, 직결(`joowon-jang/pure-language`) 설치본은 바로 갱신(`--ref <커밋SHA> --force`로 특정 커밋 재설치도 가능) |
+| **클로드 코드** | `claude plugin marketplace update pure-language` 후 `claude plugin update pure-language@pure-language` | 적용하려면 세션 재시작 |
+| **코덱스** | `codex plugin marketplace upgrade pure-language` | 필요 시 `codex plugin add pure-language@pure-language` |
+| **오 마이 파이** | `omp plugin install github:joowon-jang/pure-language --force` | 실행 중인 `omp` 세션은 재시작 필요 |
+| **파이** | `pi update git:github.com/joowon-jang/pure-language` | `pi update`로 전체 확장 갱신 가능 |
+| **오픈클로** | `openclaw plugins update pure-language` | 또는 `openclaw plugins install git:github.com/joowon-jang/pure-language --force --accept-capabilities` 재설치, 윈도우에서는 게이트웨이 재시작 |
+| **오픈코드 (v2)** | `opencode plugin update` | `opencode plugin check`로 업데이트 확인 가능 |
+| **딥시크 하네스 (`dsh`)** | `dsh plugin --profile <프로필> add github:joowon-jang/pure-language` | 또는 `dsh plugin --profile <프로필> update pure-language` (`desktop`은 앱 내 또는 번들 `dsh` 사용) |
 
 ## 비용 줄이기
 

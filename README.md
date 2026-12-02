@@ -206,7 +206,20 @@ opencode plugin add github:joowon-jang/pure-language
 dsh plugin --profile <profile> add github:joowon-jang/pure-language
 ```
 
-Replace `<profile>` with the profile you run, such as `desktop` or `dsh-tui`.
+Replace `<profile>` with a CLI profile such as `tui`, `dsh-tui`, or `web`. (The `desktop` profile is managed by the DeepSeek Harness Desktop app—use the Desktop app or its bundled `dsh` binary.)
+
+## Update
+
+| Host | Command | Notes |
+|---|---|---|
+| **Hermes Agent** | `hermes plugins update pure-language` | Catalog installs update once the catalog entry moves; direct `joowon-jang/pure-language` installs update immediately (or reinstall with `--ref <sha> --force`) |
+| **Claude Code** | `claude plugin marketplace update pure-language` then `claude plugin update pure-language@pure-language` | Restart the Claude Code session to apply |
+| **Codex** | `codex plugin marketplace upgrade pure-language` | Run `codex plugin add pure-language@pure-language` if prompted to refresh the plugin |
+| **Oh My Pi** | `omp plugin install github:joowon-jang/pure-language --force` | Restart any active `omp` session to load the new build |
+| **Pi** | `pi update git:github.com/joowon-jang/pure-language` | `pi update` updates all installed extensions |
+| **OpenClaw** | `openclaw plugins update pure-language` | Or reinstall with `openclaw plugins install git:github.com/joowon-jang/pure-language --force --accept-capabilities`; restart the Gateway on Windows |
+| **OpenCode (v2)** | `opencode plugin update` | Check status beforehand with `opencode plugin check` |
+| **DeepSeek Harness (`dsh`)** | `dsh plugin --profile <profile> add github:joowon-jang/pure-language` | Or `dsh plugin --profile <profile> update pure-language`; use the Desktop bundled `dsh` for `desktop` |
 
 ## Settings
 
