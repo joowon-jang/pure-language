@@ -11,6 +11,7 @@ Settings: ``$HERMES_HOME/pure-language.json`` (see README). Optional log:
 ``$HERMES_HOME/logs/pure-language.log`` (off by default; snippets only).
 """
 
+import contextvars
 import logging
 import os
 import re
@@ -147,7 +148,8 @@ def _rewriter(lines, target, allowed, sample):
             box["v"] = _call_model(lines, target, allowed, sample)
         except Exception as exc:  # reported below
             box["e"] = exc
-    th = threading.Thread(target=work, name="pure-language-rewrite", daemon=True)
+    ctx_copy = contextvars.copy_context()
+    th = threading.Thread(target=ctx_copy.run, args=(work,), name="pure-language-rewrite", daemon=True)
     th.start()
     th.join(budget)
     if th.is_alive() or "e" in box:

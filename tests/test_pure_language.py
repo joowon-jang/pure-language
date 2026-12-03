@@ -2,6 +2,7 @@
 
     python -m unittest discover -s tests        # from the repository root
 """
+import contextvars
 import importlib.util
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1100,6 +1102,64 @@ class GluedUppercaseFragment(unittest.TestCase):
             self.assertEqual(out, text)
             self.assertEqual(hits, [])
         self.assertEqual(calls, [])
+
+
+class RewriterContextAndEmailFallback(unittest.TestCase):
+    def test_rewriter_propagates_contextvars_to_worker_thread(self):
+        scope_var = contextvars.ContextVar("test_secret_scope", default=None)
+        seen = []
+
+        class FakeLlm:
+            def complete_structured(self, **kwargs):
+                seen.append(scope_var.get())
+                if scope_var.get() != "dodo-scope":
+                    raise RuntimeError("missing contextvar scope in worker thread")
+                return SimpleNamespace(parsed={"lines": ["지메일 받은편지함을 확인합니다."]})
+
+        class FakeCtx:
+            llm = FakeLlm()
+
+        saved = (H._CTX, H._TASK_OK, H._BREAKER["until"])
+        token = scope_var.set("dodo-scope")
+        try:
+            H._CTX = FakeCtx()
+            H._TASK_OK = False
+            H._BREAKER["until"] = 0.0
+            got = H._rewriter(["지메일收件함을 확인합니다."], "ko", frozenset({"ko"}), "확인해줘")
+            self.assertEqual(got, ["지메일 받은편지함을 확인합니다."])
+            self.assertEqual(seen, ["dodo-scope"])
+            self.assertEqual(H._BREAKER["until"], 0.0)
+        finally:
+            scope_var.reset(token)
+            H._CTX, H._TASK_OK, H._BREAKER["until"] = saved
+
+    def test_chinese_email_fallback_words_and_model_first(self):
+        out_inbox, hits_inbox = E.clean(
+            "예약 작업이 지메일收件함을 읽기 전용으로 스캔합니다.",
+            rewrite=False, target="ko", allowed={"ko"},
+        )
+        self.assertEqual(out_inbox, "예약 작업이 지메일수신함을 읽기 전용으로 스캔합니다.")
+        self.assertNotIn("수건", out_inbox)
+        self.assertTrue(hits_inbox)
+
+        out_terms, _ = E.clean(
+            "收件箱을 확인하고 发件箱과 邮箱와 邮件를 점검하세요.",
+            rewrite=False, target="ko", allowed={"ko"},
+        )
+        self.assertEqual(out_terms, "받은편지함을 확인하고 보낸편지함과 메일함과 메일을 점검하세요.")
+
+        seen = []
+
+        def fake_rw(lines, *a):
+            seen.extend(lines)
+            return ["예약 작업이 지메일 받은편지함을 읽기 전용으로 스캔합니다."] * len(lines)
+
+        out_rw, _ = E.clean(
+            "예약 작업이 지메일收件함을 읽기 전용으로 스캔합니다.",
+            target="ko", allowed={"ko"}, rewriter=fake_rw,
+        )
+        self.assertEqual(seen, ["예약 작업이 지메일收件함을 읽기 전용으로 스캔합니다."])
+        self.assertEqual(out_rw, "예약 작업이 지메일 받은편지함을 읽기 전용으로 스캔합니다.")
 
 
 if __name__ == "__main__":

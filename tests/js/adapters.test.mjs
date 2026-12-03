@@ -1011,3 +1011,23 @@ test("engine: glued uppercase predicate leaks caught while acronyms with particl
   );
   assert.equal(shown, "이 조합이 가장 …합니다. CORS를 설정합니다.");
 });
+
+test("engine: Chinese email fallback words map cleanly without Hanja nonsense", async () => {
+  const localInbox = E.cleanLocal("예약 작업이 지메일收件함을 읽기 전용으로 스캔합니다.", { target: "ko" });
+  assert.equal(localInbox.text, "예약 작업이 지메일수신함을 읽기 전용으로 스캔합니다.");
+
+  const localTerms = E.cleanLocal("收件箱을 확인하고 发件箱과 邮箱와 邮件를 점검하세요.", { target: "ko" });
+  assert.equal(localTerms.text, "받은편지함을 확인하고 보낸편지함과 메일함과 메일을 점검하세요.");
+
+  const seen = [];
+  const rewritten = await E.clean("예약 작업이 지메일收件함을 읽기 전용으로 스캔합니다.", {
+    target: "ko",
+    allowed: ["ko"],
+    rewriter: async (lines) => {
+      seen.push(...lines);
+      return lines.map(() => "예약 작업이 지메일 받은편지함을 읽기 전용으로 스캔합니다.");
+    },
+  });
+  assert.deepEqual(seen, ["예약 작업이 지메일收件함을 읽기 전용으로 스캔합니다."]);
+  assert.equal(rewritten.text, "예약 작업이 지메일 받은편지함을 읽기 전용으로 스캔합니다.");
+});

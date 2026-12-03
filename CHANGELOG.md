@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2
+
+Hermes (`__init__.py`): `_rewriter()` now propagates caller `contextvars` via `contextvars.copy_context().run(...)` into the bounded timeout worker thread, fixing `UnscopedSecretError` failures on Hermes multiplexed gateways (`gateway.multiplex_profiles: true`) where `ctx.llm.complete_structured()` requires the active profile's secret scope and `HERMES_HOME`.
+Core engines (`engine/core.py` and `engine/data/tables.json` for `js/engine.mjs`): added common Chinese email/inbox terms (`收件箱`, `收件函`, `收件盒`, `收件`, `发件箱`/`發件箱`, `发件`/`發件`, `邮箱`/`郵箱`, `邮件`/`郵件`) to `_WORDS` so local fallback never turns `收件` into Hanja reading `수건`.
+
 ## 0.3.1
 
 Core engines (`engine/core.py` and `js/engine.mjs`, Korean turns): 4+ letter all-caps fragments glued straight onto Korean predicate endings (`ECONOM합니다`, `VERIFY했다`, `OPTIMIZE하는`, `ECONOM적인`, etc.) are no longer skipped as acronyms and now reach the rewriter (or get flagged/marked when unrewritten). Unregistered 4+ letter acronyms followed by Korean particles or compound nouns (`CORS를`, `REST로`, `UUID가`, `GDPR을`, `MBTI가`, `CASE문`, `UPDATE문`), short caps (`CPU를`, `MVP를`, `PM과`, `PR합니다`), and spaced quotes stay exempt.

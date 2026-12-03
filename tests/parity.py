@@ -59,6 +59,7 @@ TEXTS = [
     "Aceasta și este o propoziție în limba română pentru tine.",
     "가드 한 줄(76토큰)만 남기는 조합이 가장 ECONOM합니다. VERIFY했다. OPTIMIZE하는 중이고 ECONOM적입니다.",
     "CORS를 설정하고 REST로 UUID가 전달되며 GDPR을 준수합니다. SQL의 CASE문과 UPDATE문, DHCP할당, OECD한국, CORS적용, PR합니다.",
+    "예약 작업이 지메일收件함을 스캔하고 收件箱·发件箱·邮件을 확인합니다.",
 ]
 MSGS = [
     ["한국어로 하라고", "continue", "ok", "go on", "yes please", "answer in English", "thanks", "다시 한국어로 대답해"],
