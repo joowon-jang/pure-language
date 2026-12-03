@@ -79,6 +79,29 @@ _PAIR = {"이": ("이", "가"), "가": ("이", "가"), "은": ("은", "는"), "�
          "을": ("을", "를"), "를": ("을", "를"), "과": ("과", "와"), "와": ("과", "와"),
          "으로": ("으로", "로"), "로": ("으로", "로"), "이랑": ("이랑", "랑"), "랑": ("이랑", "랑")}
 _VERBAL_RE = re.compile(r"^(는데|는지|는다|는|고|면|지만|니까|다|서|도록|려|며|겠|었|았|자|게|기)")
+# Unambiguous Korean predicate endings glued straight onto an all-caps fragment
+# (ECONOM합니다, VERIFY했다, OPTIMIZE하는, ECONOM적인). Particles (을/를/은/는/이/가/...)
+# and compound nouns (CASE문, CORS적용, DHCP할당, OECD한국, AST해석) must NOT match.
+_CAPS_PRED_RE = re.compile(
+    r"^(?:"
+    r"하(?:다|고|며|면|지|게|니|는|여|였|겠|시|셔|셨|세|십|죠|네|군|더|려|도록"
+    r"|기(?=$|[\s.,!?;:)\]\"'~…·*_]|에|는|가|를|도|만)"
+    r"|자(?=$|[\s.,!?;:)\]\"'~…·*_]))"
+    r"|합(?:니다|니까|시다)"
+    r"|해(?:요|서|야|도|라|봐|주|줘|줄|졌|진|(?=$|[\s.,!?;:)\]\"'~…·*_]))"
+    r"|했"
+    r"|한다|(?:한|할|함)(?=$|[\s.,!?;:)\]\"'~…·*_])"
+    r"|되(?:다|고|며|면|지|게|니|는|어|었|겠|시|셔|셨|세|십|죠|네|군|더|려|도록"
+    r"|기(?=$|[\s.,!?;:)\]\"'~…·*_]|에|는|가|를|도|만))"
+    r"|됩(?:니다|니까|시다)"
+    r"|돼(?:요|서|야|도|라|(?=$|[\s.,!?;:)\]\"'~…·*_]))"
+    r"|됐"
+    r"|된다|(?:된|될|됨)(?=$|[\s.,!?;:)\]\"'~…·*_])"
+    r"|적(?:인|입|이|으로|임|일|(?=$|[\s.,!?;:)\]\"'~…·*_]))"
+    r"|스럽|스러(?:워|운|우|웠|울|움)|스런"
+    r"|는데|는지|는다"
+    r")"
+)
 
 _INLINE_CODE = re.compile(r"``(?:[^`\n]|`(?!\x60)){1,200}``|`[^`\n]+`")
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
@@ -868,8 +891,12 @@ def _clean_latin(seg, exempt, res, final, glued_only=False):
         word = m.group(1)
         low = word.lower()
         if word.isupper():
-            continue                              # ACRONYM
-        if word[0].isupper():                     # Proper noun unless a plain common word
+            # All-caps glued straight onto a Korean predicate ending (ECONOM합니다)
+            # is a mangled fragment, not an acronym; 4+ letter acronyms + particles/nouns
+            # (CORS를, REST로, CASE문) and short caps (CPU를, MVP를, PR합니다) stay exempt.
+            if len(word) < 4 or low in _LATIN_ALLOW or low in exempt or not _CAPS_PRED_RE.match(seg[m.end():]):
+                continue                          # ACRONYM
+        elif word[0].isupper():                   # Proper noun unless a plain common word
             if not word[1:].islower() or low in _PROPER_COLLIDE or low not in _LATIN_COMMON:
                 continue
         if low in _LATIN_ALLOW or low in exempt:

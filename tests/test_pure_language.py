@@ -1032,5 +1032,75 @@ class Regressions2(unittest.TestCase):
             H._CFG._override.update(saved[2])
 
 
+class GluedUppercaseFragment(unittest.TestCase):
+    """All-caps glued straight onto a Korean predicate ending (ECONOM합니다) is a
+    mangled word, not an acronym: it must reach the rewriter, while acronyms
+    with particles or compound nouns stay exempt."""
+
+    def test_uppercase_predicate_fragments_are_rewritten(self):
+        def fake(lines, *a):
+            return ["이 조합이 가장 경제적입니다."] * len(lines)
+
+        out, hits = E.clean("이 조합이 가장 ECONOM합니다.", target="ko", allowed={"ko"}, rewriter=fake)
+        self.assertEqual(out, "이 조합이 가장 경제적입니다.")
+        self.assertTrue(hits)
+
+        samples = (
+            "가드 한 줄(76토큰)만 남기는 조합이 가장 ECONOM합니다.",
+            "이 조합이 가장 ECONOM한 편입니다.",
+            "설정을 VERIFY했다.",
+            "성능을 OPTIMIZE하는 중입니다.",
+            "구조가 ECONOM적입니다.",
+            "기능이 CLEAR됩니다.",
+            "이 방식이 ECONOM스럽습니다.",
+            "설정을 VERIFY할 수 있습니다.",
+        )
+        for text in samples:
+            self.assertTrue(E.leaks(text, target="ko", allowed={"ko"}), text)
+            self.assertIn("\u26a0", c(text), text)
+
+        self.assertEqual(
+            E.clean("설정을 CHECK합니다.", rewrite=False, target="ko", allowed={"ko"})[0],
+            "설정을 확인합니다.",
+        )
+        self.assertEqual(
+            E.clean("이건 CHECK는데 문제가 있습니다.", rewrite=False, target="ko", allowed={"ko"})[0],
+            "이건 확인하는데 문제가 있습니다.",
+        )
+
+    def test_english_allowed_still_catches_glued_predicate(self):
+        self.assertIn("\u26a0", c("이 조합이 가장 ECONOM합니다.", allowed={"ko", "en"}))
+        for text in ("ECONOM is a quote", "REST를 설정합니다."):
+            self.assertEqual(c(text, allowed={"ko", "en"}), text)
+
+    def test_unregistered_acronyms_with_particles_and_nouns_stay_exempt(self):
+        calls = []
+
+        def counting_fake(lines, *a):
+            calls.append(list(lines))
+            return lines
+
+        exempt_texts = (
+            "CPU를 뽑고 API를 호출합니다.",
+            "MVP를 정했습니다. PM과 회의합니다.",
+            "PR합니다. QA합니다. UX적인 관점입니다.",
+            "CORS를 설정하고 REST로 UUID가 전달됩니다.",
+            "CRUD를 구현하고 CUDA에서 WASM을 실행합니다.",
+            "GDPR을 준수하고 MBTI가 궁금하며 NASA에 보고합니다.",
+            "OECD의 통계와 TOEIC을 준비하고 KOSPI가 올랐습니다.",
+            "SQL의 CASE문과 UPDATE문을 비교하고 BASE를 기준으로 DONE으로 표시합니다.",
+            "CORS적용과 GDPR적합, DHCP할당, OECD한국, AST해석, JSON함수, DOM하위.",
+            "HTML합니다. JSON합니다. HTTP적인 구조입니다.",
+            "가드 한 줄만 남기는 조합이 가장 ECONOM 입니다.",
+        )
+        for text in exempt_texts:
+            self.assertEqual(c(text), text)
+            self.assertEqual(E.leaks(text, target="ko", allowed={"ko"}), [], text)
+            out, hits = E.clean(text, target="ko", allowed={"ko"}, rewriter=counting_fake)
+            self.assertEqual(out, text)
+            self.assertEqual(hits, [])
+        self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

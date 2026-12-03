@@ -99,6 +99,7 @@ const LATIN_COMMON = set(T.LATIN_COMMON);
 const PARTICLE_RE = /^(으로|이랑|이|가|은|는|을|를|과|와|로|랑)(?=$|[\s.,!?;:)\]"'~…·*_])/;
 const PAIR = T.PAIR;
 const VERBAL_RE = /^(는데|는지|는다|는|고|면|지만|니까|다|서|도록|려|며|겠|었|았|자|게|기)/;
+const CAPS_PRED_RE = /^(?:하(?:다|고|며|면|지|게|니|는|여|였|겠|시|셔|셨|세|십|죠|네|군|더|려|도록|기(?=$|[\s.,!?;:)\]"'~…·*_]|에|는|가|를|도|만)|자(?=$|[\s.,!?;:)\]"'~…·*_]))|합(?:니다|니까|시다)|해(?:요|서|야|도|라|봐|주|줘|줄|졌|진|(?=$|[\s.,!?;:)\]"'~…·*_]))|했|한다|(?:한|할|함)(?=$|[\s.,!?;:)\]"'~…·*_])|되(?:다|고|며|면|지|게|니|는|어|었|겠|시|셔|셨|세|십|죠|네|군|더|려|도록|기(?=$|[\s.,!?;:)\]"'~…·*_]|에|는|가|를|도|만))|됩(?:니다|니까|시다)|돼(?:요|서|야|도|라|(?=$|[\s.,!?;:)\]"'~…·*_]))|됐|된다|(?:된|될|됨)(?=$|[\s.,!?;:)\]"'~…·*_])|적(?:인|입|이|으로|임|일|(?=$|[\s.,!?;:)\]"'~…·*_]))|스럽|스러(?:워|운|우|웠|울|움)|스런|는데|는지|는다)/;
 
 export const INLINE_CODE = /``(?:[^`\n]|`(?!\x60)){1,200}``|`[^`\n]+`/g;
 const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/;
@@ -685,8 +686,9 @@ function cleanLatin(seg, exempt, res, final, gluedOnly = false, hide = false) {
     if (phraseSpans.some(([pa, pb]) => pa <= start && end <= pb)) continue;
     const word = m[1];
     const low = word.toLowerCase();
-    if (isUpper(word)) continue;
-    if (isUpper(word[0])) {
+    if (isUpper(word)) {
+      if (word.length < 4 || LATIN_ALLOW.has(low) || exempt.has(low) || !CAPS_PRED_RE.test(seg.slice(end))) continue;
+    } else if (isUpper(word[0])) {
       if (!isLower(word.slice(1)) || PROPER_COLLIDE.has(low) || !LATIN_COMMON.has(low)) continue;
     }
     if (LATIN_ALLOW.has(low) || exempt.has(low)) continue;

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+Core engines (`engine/core.py` and `js/engine.mjs`, Korean turns): 4+ letter all-caps fragments glued straight onto Korean predicate endings (`ECONOM합니다`, `VERIFY했다`, `OPTIMIZE하는`, `ECONOM적인`, etc.) are no longer skipped as acronyms and now reach the rewriter (or get flagged/marked when unrewritten). Unregistered 4+ letter acronyms followed by Korean particles or compound nouns (`CORS를`, `REST로`, `UUID가`, `GDPR을`, `MBTI가`, `CASE문`, `UPDATE문`), short caps (`CPU를`, `MVP를`, `PM과`, `PR합니다`), and spaced quotes stay exempt.
+Manifests & docs: added `default_language` dropdown choices (`plugin.yaml`, `openclaw.plugin.json`) and documented all 54 ISO 639-1 language codes.
+
 ## 0.3.0
 
 New hosts: OpenCode (v2 server plugin via `js/opencode.mjs` and `exports["./server"]`) and DeepSeek Harness (`dsh` Cordis bundle via `js/dsh.mjs` + `cordis.patch.yml`). OpenCode v2 injects the guard via `session.hook("context")`, collects tool output and attaches reminders via `tool.hook("execute.after")`, and steers corrections on `experimental.idle` via `ctx.session.synthetic`. DeepSeek Harness registers `systemPrompt.section`, attaches reminders in `tools/post-execute`, cleans and rewrites `text` blocks in-stream via `llm/stream` (`ctx.llm.prepareCall`, with `stream_buffer: false` to stream raw deltas instead), and falls back to `agent/turn-stopping` (`agent.steer`). Both reuse `tool_reminder: true`.

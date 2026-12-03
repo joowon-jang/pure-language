@@ -977,3 +977,37 @@ test("dsh: stream_buffer false yields live deltas and steers on turn-stopping", 
   assert.equal(host.steered.length, 1);
   assert.match(host.steered[0].content[0].text, /tricky/);
 });
+
+test("engine: glued uppercase predicate leaks caught while acronyms with particles/nouns stay exempt", async () => {
+  const rewritten = await E.clean("이 조합이 가장 ECONOM합니다.", {
+    target: "ko",
+    allowed: ["ko"],
+    rewriter: async (lines) => lines.map(() => "이 조합이 가장 경제적입니다."),
+  });
+  assert.equal(rewritten.text, "이 조합이 가장 경제적입니다.");
+  assert.ok(rewritten.hits.length > 0);
+
+  const marked = E.cleanLocal("이 조합이 가장 ECONOM합니다.", { target: "ko", mark: true });
+  assert.ok(marked.text.includes("ECONOM⚠합니다."));
+
+  const exempt = "CORS를 설정하고 REST로 UUID가 전달됩니다. SQL의 CASE문과 UPDATE문, GDPR적합, DHCP할당, OECD한국, PR합니다.";
+  assert.deepEqual(E.leaks(exempt, { target: "ko", allowed: ["ko"] }), []);
+  let rwCalls = 0;
+  const cleanExempt = await E.clean(exempt, {
+    target: "ko",
+    allowed: ["ko"],
+    rewriter: async (lines) => {
+      rwCalls++;
+      return lines;
+    },
+  });
+  assert.equal(rwCalls, 0);
+  assert.equal(cleanExempt.text, exempt);
+
+  const shown = displayText(
+    "이 조합이 가장 ECONOM합니다. CORS를 설정합니다.",
+    { target: "ko", allowed: new Set(["ko"]), skip: false, text: "", userWords: new Set(), userCjk: new Set(), tools: [] },
+    loadSettings([]),
+  );
+  assert.equal(shown, "이 조합이 가장 …합니다. CORS를 설정합니다.");
+});
