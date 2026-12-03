@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+Hermes (`__init__.py`): the `pure_language_rewrite` auxiliary slot now registers with `defaults={"reasoning_effort": "none"}` (retried without `defaults` on hosts that do not take it). Hermes sent the rewrite with no reasoning field and no output cap, so a reasoning main model thought first: local Qwen3.8 at `xhigh` spent 77 s and 3,745 thinking tokens on one line, every rewrite hit the 15 s deadline, and leaks such as `안 Suchように` reached Discord unfixed. With reasoning off the same call returns in 1.7 s. A user-set `auxiliary.pure_language_rewrite.reasoning_effort` still wins.
+Hermes: the rewrite breaker no longer pauses every session for 10 minutes after one failure. It trips after two failures or timeouts in a row and pauses for 2 minutes; a success clears the count.
+
 ## 0.3.2
 
 Hermes (`__init__.py`): `_rewriter()` now propagates caller `contextvars` via `contextvars.copy_context().run(...)` into the bounded timeout worker thread, fixing `UnscopedSecretError` failures on Hermes multiplexed gateways (`gateway.multiplex_profiles: true`) where `ctx.llm.complete_structured()` requires the active profile's secret scope and `HERMES_HOME`.

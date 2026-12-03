@@ -125,15 +125,24 @@ def _log_path():
     return os.path.join(_hermes_home(), "logs", "pure-language.log") if _CFG["log"] else None
 
 
-_BREAKER = {"until": 0.0}   # model rewrites paused after a failure (seconds since epoch)
-_PAUSE = 600
+# Model rewrites pause after repeated failures (``until``: seconds since epoch). One gateway
+# serves every session and profile, and a local model shares its GPU with them: one slow
+# call is usually a busy moment, not a dead route, so only a second failure in a row
+# pauses, and only for two minutes.
+_BREAKER = {"until": 0.0, "fails": 0}
+_PAUSE = 120
+_TRIP_AFTER = 2
+# The rewrite is a short format-preserving edit. A reasoning model left at its default
+# effort thinks first (local Qwen at xhigh: 77 s and 3,745 thinking tokens for one line), so
+# the bounded call never returned text. Users can still set the effort on the slot.
+_TASK_DEFAULTS = {"reasoning_effort": "none"}
 
 
 def _rewriter(lines, target, allowed, sample):
     """Bounded model rewrite. Hermes cancels a hook that runs past 30 s and then skips
     it for 60 s, which would deliver the raw answer with no fix at all. So the call
-    gets a hard deadline in a worker thread, and after a failure or timeout model
-    rewrites pause for 10 minutes (local fixes and marks still apply)."""
+    gets a hard deadline in a worker thread; after two failures or timeouts in a row
+    model rewrites pause for two minutes (local fixes and marks still apply)."""
     with _LOCK:
         ctx = _CTX
         has_llm = bool(ctx is not None and getattr(ctx, "llm", None))
@@ -154,10 +163,18 @@ def _rewriter(lines, target, allowed, sample):
     th.join(budget)
     if th.is_alive() or "e" in box:
         with _LOCK:
-            _BREAKER["until"] = time.time() + _PAUSE
-        log.warning("pure-language: rewrite %s; model rewrites paused for %d s",
-                    "timed out after %ds" % budget if th.is_alive() else "failed: %s" % box["e"], _PAUSE)
+            _BREAKER["fails"] += 1
+            tripped = _BREAKER["fails"] >= _TRIP_AFTER
+            if tripped:
+                _BREAKER["until"] = time.time() + _PAUSE
+        reason = "timed out after %ds" % budget if th.is_alive() else "failed: %s" % box["e"]
+        if tripped:
+            log.warning("pure-language: rewrite %s; model rewrites paused for %d s", reason, _PAUSE)
+        else:
+            log.warning("pure-language: rewrite %s; will try again on the next answer", reason)
         return None
+    with _LOCK:
+        _BREAKER["fails"] = 0
     return box.get("v")
 
 
@@ -504,9 +521,15 @@ def register(ctx):
         _CTX = ctx
         _TASK_OK = False
     try:
-        ctx.register_auxiliary_task(
-            _TASK, display_name="Language rewrite",
-            description="pure-language: rewrite only the lines that mix in another language")
+        try:
+            ctx.register_auxiliary_task(
+                _TASK, display_name="Language rewrite",
+                description="pure-language: rewrite only the lines that mix in another language",
+                defaults=dict(_TASK_DEFAULTS))
+        except TypeError:  # hosts whose register_auxiliary_task has no ``defaults``
+            ctx.register_auxiliary_task(
+                _TASK, display_name="Language rewrite",
+                description="pure-language: rewrite only the lines that mix in another language")
         with _LOCK:
             _TASK_OK = True
     except Exception as exc:  # older hosts without auxiliary tasks

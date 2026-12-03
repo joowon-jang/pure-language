@@ -233,6 +233,41 @@ class Hermes(unittest.TestCase):
                                          "on_interim_message", "transform_llm_output"])
         self.assertEqual(seen["middleware"], ["llm_request"])
 
+    def test_rewrite_task_turns_reasoning_off(self):
+        # A reasoning model on the main slot (local Qwen with effort xhigh) spent 77 s and 3,745
+        # thinking tokens on one line: the 15 s rewrite could never finish. The slot asks for no
+        # reasoning by default; the user's auxiliary.pure_language_rewrite block still wins.
+        seen = {}
+
+        class Ctx:
+            llm = None
+
+            def register_auxiliary_task(self, key, **kw):
+                seen.update(kw)
+
+            def register_hook(self, name, cb, **kw):
+                pass
+
+        H.register(Ctx())
+        self.assertEqual(seen["defaults"], {"reasoning_effort": "none"})
+        self.assertTrue(H._TASK_OK)
+
+    def test_rewrite_task_on_host_without_defaults(self):
+        calls = []
+
+        class Ctx:
+            llm = None
+
+            def register_auxiliary_task(self, key, *, display_name, description):
+                calls.append(key)
+
+            def register_hook(self, name, cb, **kw):
+                pass
+
+        H.register(Ctx())
+        self.assertEqual(calls, ["pure_language_rewrite"])   # retried without defaults
+        self.assertTrue(H._TASK_OK)
+
     def test_progress_note_feedback(self):
         H._on_pre_llm(session_id="n", user_message="이 계정을 지워 줘", turn_id="N1")
         first = H._on_tool_result(result="ok", session_id="n", turn_id="N1")
@@ -565,12 +600,12 @@ class Guard(unittest.TestCase):
 
 class Deadline(unittest.TestCase):
     def setUp(self):
-        H._BREAKER["until"] = 0.0
+        H._BREAKER.update(until=0.0, fails=0)
         self.saved = (H._CTX, H._call_model, H._CFG["timeout"])
 
     def tearDown(self):
         H._CTX, H._call_model, H._CFG["timeout"] = self.saved
-        H._BREAKER["until"] = 0.0
+        H._BREAKER.update(until=0.0, fails=0)
 
     def test_slow_model_falls_back_in_time_and_pauses(self):
         import time as _t
@@ -585,11 +620,29 @@ class Deadline(unittest.TestCase):
         out = H._on_transform(response_text="반영까지 보통 one week 정도 걸립니다.", session_id="d", turn_id="D1")
         self.assertLess(_t.time() - t0, 7)               # well under Hermes' 30 s hook limit
         self.assertIsNone(out)                            # unfixed words are left as written
-        self.assertGreater(H._BREAKER["until"], _t.time())
+        # one slow call (a busy local GPU) must not switch rewrites off for every session
+        self.assertEqual(H._BREAKER["until"], 0.0)
         H._on_pre_llm(session_id="d", user_message="또?", turn_id="D2")
         t0 = _t.time()
         H._on_transform(response_text="이것도 tricky한 부분입니다.", session_id="d", turn_id="D2")
-        self.assertLess(_t.time() - t0, 1)               # paused: no second wait
+        self.assertGreater(_t.time() - t0, 4)            # tried again
+        self.assertGreater(H._BREAKER["until"], _t.time())  # second failure in a row: pause
+        self.assertLessEqual(H._BREAKER["until"] - _t.time(), H._PAUSE)
+        self.assertLessEqual(H._PAUSE, 120)
+        H._on_pre_llm(session_id="d", user_message="또또?", turn_id="D3")
+        t0 = _t.time()
+        H._on_transform(response_text="이번에도 tricky한 부분입니다.", session_id="d", turn_id="D3")
+        self.assertLess(_t.time() - t0, 1)               # paused: no third wait
+
+    def test_success_resets_failure_count(self):
+        class Ctx:
+            llm = object()
+        H._CTX = Ctx()
+        H._BREAKER["fails"] = 1
+        H._call_model = lambda lines, *a: ["고쳐진 줄"] * len(lines)
+        self.assertEqual(H._rewriter(["a one week"], "ko", frozenset({"ko"}), ""), ["고쳐진 줄"])
+        self.assertEqual(H._BREAKER["fails"], 0)
+        self.assertEqual(H._BREAKER["until"], 0.0)
 
 
 class CliHooks(unittest.TestCase):
@@ -1119,19 +1172,21 @@ class RewriterContextAndEmailFallback(unittest.TestCase):
         class FakeCtx:
             llm = FakeLlm()
 
-        saved = (H._CTX, H._TASK_OK, H._BREAKER["until"])
+        saved = (H._CTX, H._TASK_OK, dict(H._BREAKER))
         token = scope_var.set("dodo-scope")
         try:
             H._CTX = FakeCtx()
             H._TASK_OK = False
-            H._BREAKER["until"] = 0.0
+            H._BREAKER.update(until=0.0, fails=0)
             got = H._rewriter(["지메일收件함을 확인합니다."], "ko", frozenset({"ko"}), "확인해줘")
             self.assertEqual(got, ["지메일 받은편지함을 확인합니다."])
             self.assertEqual(seen, ["dodo-scope"])
             self.assertEqual(H._BREAKER["until"], 0.0)
         finally:
             scope_var.reset(token)
-            H._CTX, H._TASK_OK, H._BREAKER["until"] = saved
+            H._CTX, H._TASK_OK = saved[:2]
+            H._BREAKER.clear()
+            H._BREAKER.update(saved[2])
 
     def test_chinese_email_fallback_words_and_model_first(self):
         out_inbox, hits_inbox = E.clean(

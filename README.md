@@ -255,7 +255,7 @@ Optional JSON file; every key is optional.
 | `default_language` | `en` | Language code used when a message is too short to detect and there is no earlier turn (dropdown in Hermes and OpenClaw; JSON setting elsewhere). Codes: `am` (Amharic), `ar` (Arabic), `bg` (Bulgarian), `bn` (Bengali), `bo` (Tibetan), `cs` (Czech), `da` (Danish), `de` (German), `el` (Greek), `en` (English), `es` (Spanish), `fa` (Persian), `fi` (Finnish), `fr` (French), `gu` (Gujarati), `he` (Hebrew), `hi` (Hindi), `hu` (Hungarian), `hy` (Armenian), `id` (Indonesian), `it` (Italian), `ja` (Japanese), `ka` (Georgian), `kk` (Kazakh), `km` (Khmer), `kn` (Kannada), `ko` (Korean), `lo` (Lao), `ml` (Malayalam), `mn` (Mongolian), `mr` (Marathi), `ms` (Malay), `my` (Burmese), `ne` (Nepali), `nl` (Dutch), `no` (Norwegian), `pa` (Punjabi), `pl` (Polish), `pt` (Portuguese), `ro` (Romanian), `ru` (Russian), `si` (Sinhala), `sr` (Serbian), `sv` (Swedish), `sw` (Swahili), `ta` (Tamil), `te` (Telugu), `th` (Thai), `tl` (Filipino), `tr` (Turkish), `uk` (Ukrainian), `ur` (Urdu), `vi` (Vietnamese), `zh` (Chinese) |
 | `rewrite` | `true` | Hermes: rewrite unfixable lines with the model (off = local rules and `⚠` only) |
 | `hold_stream` | `false` | Hermes: do not stream; show only the cleaned answer. If the cleaner fails, Hermes shows a fixed notice instead of the answer. On a Hermes with `transform_interim_message`, progress notes are cleaned before they are shown (a note that stays in another language is hidden); without it they are hidden |
-| `timeout` | `15` | Hard deadline in seconds for the rewrite call (5–20). Hermes cancels a hook after 30 s and then skips it for 60 s, so the plugin stops waiting first, keeps the local fixes, and pauses model rewrites for 10 minutes after a failure or timeout |
+| `timeout` | `15` | Hard deadline in seconds for the rewrite call (5–20). Hermes cancels a hook after 30 s and then skips it for 60 s, so the plugin stops waiting first and keeps the local fixes. After two failures or timeouts in a row, model rewrites pause for 2 minutes; one success clears the count |
 | `max_lines` | `20` | Hermes: most lines sent in one rewrite call |
 | `stop_action` | `rewrite` | Claude Code / Codex: `rewrite` asks for a short correction, `off` only injects the guard |
 | `stop_min_hits` | `1` | Claude Code / Codex / OpenClaw / Pi / OpenCode / DeepSeek Harness: distinct leaked words needed before asking the model for a correction (an extra turn). Raise it to save cost; fewer only tighten the rule for the next turn. A reply in the wrong language always triggers it |
@@ -277,6 +277,12 @@ auxiliary:
     provider: anthropic
     model: claude-haiku-4-5
 ```
+
+The slot turns reasoning off by default (`reasoning_effort: none`; on a route that cannot
+disable it, Hermes steps up to its lowest level). A rewrite is a short, format-preserving
+edit, and a reasoning model left at its default effort thinks first: a local Qwen at `xhigh`
+took 77 s for one line and missed the deadline every time. To turn reasoning back on, set
+`hermes config set auxiliary.pure_language_rewrite.reasoning_effort low`.
 
 ## Cost
 
