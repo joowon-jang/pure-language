@@ -1,6 +1,7 @@
 // Adapter tests with fake hosts: node --test tests/js/
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import piExt, { _setAiForTests, _agentDirs } from "../../js/pi-extension.mjs";
@@ -527,6 +528,23 @@ test("loadSettings validates numeric, boolean, and stop_action fields independen
   const off = loadSettings([], { tool_reminder: false, stream_buffer: false });
   assert.equal(off.tool_reminder, false);
   assert.equal(off.stream_buffer, false);
+  assert.equal(loadSettings([], { default_language: " KO " }).default_language, "ko");
+  assert.equal(loadSettings([], { default_language: "   " }).default_language, "en");
+});
+
+test("openclaw.plugin.json default_language enum and description cover all engine languages", () => {
+  const manifest = JSON.parse(readFileSync(new URL("../../openclaw.plugin.json", import.meta.url), "utf8"));
+  const tables = JSON.parse(readFileSync(new URL("../../engine/data/tables.json", import.meta.url), "utf8"));
+  const expectedCodes = Object.keys(tables.LANGS).sort();
+  assert.equal(expectedCodes.length, 54);
+  const dl = manifest.configSchema.properties.default_language;
+  assert.equal(dl.default, "en");
+  assert.deepEqual(dl.enum, expectedCodes);
+  assert.ok(dl.enum.includes("no"));
+  for (const [code, info] of Object.entries(tables.LANGS)) {
+    assert.ok(dl.description.includes(`${code} (${info[0]})`), `missing ${code} (${info[0]})`);
+  }
+  assert.equal(manifest.uiHints?.default_language?.label, "Default language");
 });
 
 test("toolReminder mirrors Hermes English optimization and respects tool_reminder flag", () => {

@@ -16,9 +16,10 @@ provides_middleware:
 config_schema:
   default_language:
     type: str
+    choices: ["am", "ar", "bg", "bn", "bo", "cs", "da", "de", "el", "en", "es", "fa", "fi", "fr", "gu", "he", "hi", "hu", "hy", "id", "it", "ja", "ka", "kk", "km", "kn", "ko", "lo", "ml", "mn", "mr", "ms", "my", "ne", "nl", "no", "pa", "pl", "pt", "ro", "ru", "si", "sr", "sv", "sw", "ta", "te", "th", "tl", "tr", "uk", "ur", "vi", "zh"]
     default: en
     label: Default language
-    description: Language code used when a message is too short to detect and no earlier turn exists
+    description: "Language code used when a message is too short to detect and no earlier turn exists. Codes: am (Amharic), ar (Arabic), bg (Bulgarian), bn (Bengali), bo (Tibetan), cs (Czech), da (Danish), de (German), el (Greek), en (English), es (Spanish), fa (Persian), fi (Finnish), fr (French), gu (Gujarati), he (Hebrew), hi (Hindi), hu (Hungarian), hy (Armenian), id (Indonesian), it (Italian), ja (Japanese), ka (Georgian), kk (Kazakh), km (Khmer), kn (Kannada), ko (Korean), lo (Lao), ml (Malayalam), mn (Mongolian), mr (Marathi), ms (Malay), my (Burmese), ne (Nepali), nl (Dutch), no (Norwegian), pa (Punjabi), pl (Polish), pt (Portuguese), ro (Romanian), ru (Russian), si (Sinhala), sr (Serbian), sv (Swedish), sw (Swahili), ta (Tamil), te (Telugu), th (Thai), tl (Filipino), tr (Turkish), uk (Ukrainian), ur (Urdu), vi (Vietnamese), zh (Chinese)"
   rewrite:
     type: bool
     default: true

@@ -5,7 +5,7 @@ import json
 import os
 
 DEFAULTS = {
-    "default_language": "en",   # used when a message is too short to detect and no earlier turn exists
+    "default_language": "en",   # ISO 639-1 code (en, ko, ja, zh, ...) used when a message is too short to detect and no earlier turn exists
     "rewrite": True,            # Hermes: rewrite unfixable lines with the user's model
     "hold_stream": False,       # Hermes: hide streaming, show only the cleaned answer
     "timeout": 15,              # Hermes: seconds for the rewrite call (host stops hooks at 30)
@@ -61,8 +61,10 @@ def load(paths, inline=None):
         cfg["stop_action"] = "rewrite"
     if cfg["local_fix"] not in ("fallback", "first"):
         cfg["local_fix"] = "fallback"
-    if not isinstance(cfg["default_language"], str) or not cfg["default_language"]:
+    if not isinstance(cfg["default_language"], str) or not cfg["default_language"].strip():
         cfg["default_language"] = "en"
+    else:
+        cfg["default_language"] = cfg["default_language"].strip().lower()
     for k in ("rewrite", "hold_stream", "tool_reminder", "mark", "log"):
         if not isinstance(cfg[k], bool):
             cfg[k] = DEFAULTS[k]

@@ -5,6 +5,7 @@
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -943,6 +944,37 @@ class Regressions2(unittest.TestCase):
         cfg2 = S.load([], inline={"timeout": True, "max_lines": 9})
         self.assertEqual(cfg2["timeout"], 15)
         self.assertEqual(cfg2["max_lines"], 9)
+        self.assertEqual(S.load([], inline={"default_language": " KO "})["default_language"], "ko")
+        self.assertEqual(S.load([], inline={"default_language": "   "})["default_language"], "en")
+
+    def test_default_language_manifest_choices_and_descriptions(self):
+        expected_codes = sorted(E._LANGS.keys())
+        self.assertEqual(len(expected_codes), 54)
+        with open(os.path.join(ROOT, "plugin.yaml"), encoding="utf-8") as fh:
+            plugin_yaml = fh.read()
+        m_block = re.search(r"(?ms)^  default_language:\r?\n((?:    .*\r?\n)+)", plugin_yaml)
+        self.assertIsNotNone(m_block)
+        block = m_block.group(1)
+        m_choices = re.search(r"^\s*choices:\s*(\[[^\r\n]+\])\s*$", block, re.M)
+        self.assertIsNotNone(m_choices)
+        choices = json.loads(m_choices.group(1))
+        self.assertEqual(choices, expected_codes)
+        self.assertIn("no", choices)
+        m_desc = re.search(r'^\s*description:\s*"([^"\r\n]+)"\s*$', block, re.M)
+        self.assertIsNotNone(m_desc)
+        yaml_desc = m_desc.group(1)
+        for code, name in E.LANG_NAMES.items():
+            self.assertIn(f"{code} ({name})", yaml_desc)
+
+        with open(os.path.join(ROOT, "openclaw.plugin.json"), encoding="utf-8") as fh:
+            oc_manifest = json.load(fh)
+        dl = oc_manifest["configSchema"]["properties"]["default_language"]
+        self.assertEqual(dl["default"], "en")
+        self.assertEqual(dl["enum"], expected_codes)
+        self.assertIn("no", dl["enum"])
+        for code, name in E.LANG_NAMES.items():
+            self.assertIn(f"{code} ({name})", dl["description"])
+        self.assertEqual(oc_manifest["uiHints"]["default_language"]["label"], "Default language")
 
     def test_hermes_config_clean_msg_and_note_cache_scope(self):
         class Ctx:

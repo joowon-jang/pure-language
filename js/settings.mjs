@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 
 export const DEFAULTS = {
-  default_language: "en", // used when a message is too short to detect and no earlier turn exists
+  default_language: "en", // ISO 639-1 code (en, ko, ja, zh, ...) used when a message is too short to detect and no earlier turn exists
   rewrite: true,          // rewrite unfixable lines with a model before the answer is kept
   rewrite_model: "",      // Pi / Oh My Pi / DeepSeek Harness: model for rewriting ("provider/id"); empty = current model
                           // OpenClaw: model ref for api.runtime.llm.complete; empty = agent default
@@ -42,7 +42,11 @@ export function loadSettings(paths = [], inline = null) {
   cfg.timeout = Math.max(5, Math.min(25, int(cfg.timeout, DEFAULTS.timeout)));
   cfg.max_lines = Math.max(1, int(cfg.max_lines, DEFAULTS.max_lines));
   cfg.stop_min_hits = Math.max(1, int(cfg.stop_min_hits, DEFAULTS.stop_min_hits));
-  if (typeof cfg.default_language !== "string" || !cfg.default_language) cfg.default_language = "en";
+  if (typeof cfg.default_language !== "string" || !cfg.default_language.trim()) {
+    cfg.default_language = "en";
+  } else {
+    cfg.default_language = cfg.default_language.trim().toLowerCase();
+  }
   if (typeof cfg.rewrite_model !== "string") cfg.rewrite_model = "";
   if (cfg.stop_action !== "rewrite" && cfg.stop_action !== "off") cfg.stop_action = "rewrite";
   if (cfg.local_fix !== "fallback" && cfg.local_fix !== "first") cfg.local_fix = "fallback";
