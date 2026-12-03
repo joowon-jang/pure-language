@@ -29,6 +29,16 @@ for (const c of cases) {
       const fake = async (lines) => lines.map((l) => l.replace(/[A-Za-z]{3,}/g, "말"));
       const r = await E.clean(c.text, { target: c.target, allowed: c.allowed, rewriter: fake, maxLines: 20 });
       out.push([r.text, r.hits.map((h) => [h[0], h[1]])]);
+    } else if (c.op === "retry") {
+      const calls = [];
+      const fake = async (lines, target, allowed, sample) => {
+        calls.push([[...lines], E.rewriteInstructions(target, new Set(allowed), sample, lines)]);
+        return lines.map((l) => l.replace(/⟦[^⟧]*⟧/g, "그것"));
+      };
+      E._clearRewriteCache();
+      const r = await E.clean(c.text, { target: c.target, allowed: c.allowed, rewriter: fake, maxLines: 20 });
+      E._clearRewriteCache();
+      out.push([r.text, r.hits.map((h) => [h[0], h[1]]), calls]);
     } else if (c.op === "tech") out.push(sorted(E.technicalLines(c.lines)).map(Number).sort((a, b) => a - b));
     else out.push(null);
   } catch (e) {

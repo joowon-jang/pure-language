@@ -1031,3 +1031,39 @@ test("engine: Chinese email fallback words map cleanly without Hanja nonsense", 
   assert.deepEqual(seen, ["예약 작업이 지메일收件함을 읽기 전용으로 스캔합니다."]);
   assert.equal(rewritten.text, "예약 작업이 지메일 받은편지함을 읽기 전용으로 스캔합니다.");
 });
+
+test("engine: channel history above the message is not the user's words", () => {
+  const msg = "[Context around the replied-to message]\n[hermes [bot]] Hermes is shutting down, your current task " +
+    "will be interrupted. When it is back online, send any message and I'll try again.\n\n[New message]\n등록 2";
+  assert.equal(E.stripHostNotes(msg), "등록 2");
+  assert.ok(E.channelContext(msg).startsWith("[Context around"));
+  const { target, allowed } = E.resolveTurn({}, "d", msg, "ko");
+  assert.equal(target, "ko");
+  assert.deepEqual([...allowed], ["ko"]);
+});
+
+test("cleanAnswer: an unchanged line gets a marked second try; a failed second try keeps the first", async () => {
+  E._clearRewriteCache();
+  const turn = { target: "ko", allowed: new Set(["ko"]), skip: false, text: "등록 2", userWords: new Set(), userCjk: new Set(), tools: [] };
+  const cfg = { rewrite: true, local_fix: "fallback", max_lines: 20, mark: false };
+  const line = "스크립트에 경로를 박아서 다시는 안 Suchように 고쳐놨으니 다음부터는 그냥 등록돼.";
+  const calls = [];
+  const r = await cleanAnswer(line, turn, cfg, async (ls) => {
+    calls.push(ls);
+    return ls.map((l) => l.replace("안 ⟦Such⟧⟦ように⟧", "그런 일이 없도록"));
+  });
+  assert.equal(r.text, "스크립트에 경로를 박아서 다시는 그런 일이 없도록 고쳐놨으니 다음부터는 그냥 등록돼.");
+  assert.equal(calls.length, 2);
+  assert.ok(E.rewriteInstructions("ko", new Set(["ko"]), "", calls[1]).includes("never just delete"));
+  assert.ok(!E.rewriteInstructions("ko", new Set(["ko"]), "", calls[0]).includes("⟦"));
+  // first call fixes one line, the second try (for the other) throws: the first fix stays
+  E._clearRewriteCache();
+  let n = 0;
+  const two = "보통 one week 걸립니다.\n다시는 안 Suchように 고쳐놨어.";
+  const kept = await cleanAnswer(two, turn, cfg, async (ls) => {
+    if (n++) throw new Error("paused");
+    return ls.map((l) => l.replace("one week", "일주일"));
+  });
+  assert.equal(kept.text.split("\n")[0], "보통 일주일 걸립니다.");
+  E._clearRewriteCache();
+});

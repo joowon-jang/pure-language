@@ -11,7 +11,8 @@ Public API
   guard_for(target, allowed) -> str
   clean(text, ..., rewriter=None) -> (cleaned_text, hits)
   leaks(text, ...) -> hits that would be reported (no rewriting)
-  rewrite_instructions(target, allowed, sample) / REWRITE_SCHEMA
+  rewrite_instructions(target, allowed, sample, lines=()) / REWRITE_SCHEMA
+  channel_context(message) -> the channel history a gateway put above the message
   write_log(path, session_id, hits)
 """
 
@@ -566,13 +567,29 @@ _HOST_TAG_RE = re.compile(r"^[ \t]*\[/?[A-Z][A-Z0-9]*(?:[ _-][A-Z0-9]+)+\b[^\]\r
 # (agent/context_references.py): "--- Attached Context ---" up to the end of the message.
 # Those notes are English and come last, so they decided the language instead of the user.
 _HOST_FOOTER_RE = re.compile(r"^--- (?:Context Warnings|Attached Context) ---[ \t]*\r?$", re.M)
+# Hermes gateways put channel history above the user's message (Discord reply context and
+# recent channel messages, Slack threads) and start the message itself with this line
+# (gateway/run_inbound.py). The history holds the bot's own notices and other people's
+# messages, often in English: they decided the turn's languages instead of the user.
+_HOST_CHANNEL_RE = re.compile(r"^\[New message\][ \t]*\r?\n", re.M)
+
+
+def channel_context(msg):
+    """The channel history a gateway put above the user's message ("" when there is none).
+    The answer may quote it word for word, but its languages are not the user's."""
+    m = _HOST_CHANNEL_RE.search(msg or "")
+    return msg[:m.start()] if m else ""
 
 
 def strip_host_notes(msg):
-    """The user's own words: drop host notices, attachments and this plugin's rule lines."""
-    if _HOST_TURN_RE.match(msg or ""):
-        return ""   # the whole message is the host's (background job finished, nudges)
+    """The user's own words: drop host notices, channel history, attachments and this
+    plugin's rule lines."""
     msg = msg or ""
+    channel = _HOST_CHANNEL_RE.search(msg)
+    if channel:
+        msg = msg[channel.end():]
+    if _HOST_TURN_RE.match(msg):
+        return ""   # the whole message is the host's (background job finished, nudges)
     footer = _HOST_FOOTER_RE.search(msg)
     if footer:
         msg = msg[:footer.start()]
@@ -1139,7 +1156,12 @@ def _clean_line_raw(line, exempt, user_cjk, final=False, target="ko", allowed=fr
     return res
 
 
-def rewrite_instructions(target, allowed, sample):
+MARK_OPEN, MARK_CLOSE = "⟦", "⟧"   # ⟦ ⟧ around the leaked words of a second try
+
+
+def rewrite_instructions(target, allowed, sample, lines=()):
+    """``lines``: the lines being sent; a line with ⟦marked⟧ words (the second try of a
+    line the model returned unchanged) adds the rule for the marks."""
     name = LANG_NAMES.get(target, target)
     text = ("Each line mixes in words from other languages. Rewrite each line entirely in natural "
             "%s, translating every foreign word; same meaning. " % name)
@@ -1148,9 +1170,18 @@ def rewrite_instructions(target, allowed, sample):
     keep = sorted(allowed - {target})
     if keep:
         text += "Keep %s text as is. " % ", ".join(LANG_NAMES.get(l, l) for l in keep)
+    if any(MARK_OPEN in l for l in lines):
+        text += ("Words in %s%s are foreign: replace each with %s words of the same meaning "
+                 "(never just delete it) and drop the marks. " % (MARK_OPEN, MARK_CLOSE, name))
     text += ("Keep markdown, numbers, `code`, URLs, paths, names, ACRONYMS. "
              "Same line count and order, no numbering.")
     return text
+
+
+def _mark_words(line, words):
+    """``line`` with each of ``words`` wrapped in ⟦ ⟧ (longest first, one pass)."""
+    words = sorted(set(words), key=lambda w: (-len(w), w))
+    return re.sub("|".join(re.escape(w) for w in words), lambda m: MARK_OPEN + m.group(0) + MARK_CLOSE, line)
 
 
 def rewrite_max_tokens(lines):
@@ -1345,8 +1376,14 @@ def _sentences(line):
     return out
 
 
+def _cache_put(key, value):
+    if key not in _REWRITE_CACHE and len(_REWRITE_CACHE) >= _CACHE_MAX:
+        _REWRITE_CACHE.pop(next(iter(_REWRITE_CACHE)))
+    _REWRITE_CACHE[key] = value
+
+
 def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=frozenset(), user_text="",
-          rewriter=None, max_lines=20, context="", local_first=False, mark=False):
+          rewriter=None, max_lines=20, context="", local_first=False, mark=False, retry_within=3.0):
     """Returns (cleaned_text, hits). Pure apart from the optional rewrite call.
 
     With a rewriter, every line that leaks is rewritten by the model: word tables and
@@ -1356,6 +1393,9 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
 
     ``mark``: put ⚠ after what neither the model nor the rules could fix (default: leave
     it as written).
+
+    ``retry_within``: a line the model returned unchanged (or still leaking) is sent once
+    more with its leaked words marked, when the first call answered within this many seconds.
 
     ``context``: other material of this turn the answer may quote word for word
     (tool and command output). Terminal, log and stack-trace lines are never touched."""
@@ -1408,25 +1448,64 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
             plans.append(units or [(0, len(orig))])
         todo = [orig[a:b] for (_, _, orig, _), units in zip(pending, plans) for a, b in units]
         todo = [u for u in dict.fromkeys(todo) if ck(u) not in _REWRITE_CACHE][:max(1, int(max_lines))]
-        if todo and rewrite and rewriter is not None:
+        answered = rewrite and rewriter is not None   # the model answered: a second try may help
+        elapsed = 0.0
+        if todo and answered:
             got = []
+            started = time.monotonic()
             try:
                 got = rewriter(todo, target, allowed, user_text) or []
             except Exception as exc:  # the answer must never be lost
                 log.warning("pure-language: rewriter failed: %s", exc)
+            elapsed = time.monotonic() - started
+            answered = bool(got)
             for o, g in zip(todo, got):
                 if _structure_ok(o, g):
-                    if len(_REWRITE_CACHE) >= _CACHE_MAX:
-                        _REWRITE_CACHE.pop(next(iter(_REWRITE_CACHE)))
-                    _REWRITE_CACHE[ck(o)] = g
+                    _cache_put(ck(o), g)
+
+        def accepted(o, whole):
+            g = _REWRITE_CACHE.get(ck(o))
+            g = (g if whole else (g or "").strip()) if g and g.strip() else None
+            if g is not None and g != o and not any(
+                    h[0].endswith("mark") for h in _clean_line(g, exempt, user_cjk, final=True, **kw).hits):
+                return g
+            return None
+
+        # A small model often returns a short line unchanged ("안 Suchように" came back as sent,
+        # alone, every time). Send those once more with the leaked words marked, which it does
+        # translate. Only after a quick answer: the second call must fit the host's hook limit.
+        if answered and elapsed <= retry_within:
+            again = {}
+            for (_, _, orig, _), units in zip(pending, plans):
+                for a, b in units:
+                    o = orig[a:b]
+                    if o in again or accepted(o, (a, b) == (0, len(orig))) is not None:
+                        continue
+                    left = [h[1] for h in _clean_line(o, exempt, user_cjk, final=True, **kw).hits
+                            if h[0].endswith("mark") and h[1] and h[1] in o]
+                    if left and MARK_OPEN not in o and MARK_CLOSE not in o:
+                        m = _mark_words(o, left)
+                        if ck(m) not in _REWRITE_CACHE:   # tried before: do not ask again
+                            again[o] = m
+            again = dict(list(again.items())[:max(1, int(max_lines))])
+            if again:
+                got = []
+                try:
+                    got = rewriter(list(again.values()), target, allowed, user_text) or []
+                except Exception as exc:  # the answer must never be lost
+                    log.warning("pure-language: rewriter failed on the second try: %s", exc)
+                for (o, m), g in zip(again.items(), got):
+                    if isinstance(g, str):
+                        _cache_put(ck(m), g)
+                    if (isinstance(g, str) and MARK_OPEN not in g and MARK_CLOSE not in g
+                            and _structure_ok(o, g)):
+                        _cache_put(ck(o), g)
         for (i, j, orig, cr), units in zip(pending, plans):
             cand, pos, used = [], 0, 0
             for a, b in units:                    # apply each verified unit; keep the rest
-                g = _REWRITE_CACHE.get(ck(orig[a:b]))
+                g = accepted(orig[a:b], (a, b) == (0, len(orig)))
                 cand.append(orig[pos:a])
-                g = (g if (a, b) == (0, len(orig)) else (g or "").strip()) if g and g.strip() else None
-                if g is not None and g != orig[a:b] and not any(
-                        h[0].endswith("mark") for h in _clean_line(g, exempt, user_cjk, final=True, **kw).hits):
+                if g is not None:
                     cand.append(g)
                     used += 1
                 else:

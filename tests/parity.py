@@ -87,6 +87,14 @@ MSGS = [
      "> Please translate this into French\n이 인용문 무슨 뜻이야?", "영어 예시 알려줘",
      "일본어로 작성한 예시 알려줘", "영어 안 써줘도 돼"],
 ]
+# a gateway's channel history above the message (Discord reply context), then the line that
+# came back unchanged from the local model alone
+MSGS.append(["[Context around the replied-to message]\n[hermes [bot]] Hermes is shutting down, your current task "
+             "will be interrupted. When it is back online, send any message and I'll try again.\n\n[New message]\n등록 2",
+             "그거 다시 해줘"])
+TEXTS.append("참고: 방금 등록이 한 번 막혔어 — 캘린더库里 의존 패키지를 크론 실행 환경이 못 찾았거든. "
+             "스크립트에 경로를 박아서 다시는 안 Suchように 고쳐놨으니 다음부터는 그냥 등록돼.")
+
 TARGET_SETS = [("ko", ["ko"]), ("ko", ["ko", "ja"]), ("ko", ["ko", "en"]), ("en", ["en"]),
                ("ja", ["ja"]), ("zh", ["zh"]), ("fr", ["fr"]), ("de", ["de"]), ("ru", ["ru"]), ("uk", ["uk"])]
 
@@ -103,6 +111,7 @@ def builtin_cases():
     for t in TEXTS:
         cases.append({"op": "rewrite", "text": t, "target": "ko", "allowed": ["ko"]})
         cases.append({"op": "rewrite", "text": t + " " + t, "target": "ko", "allowed": ["ko"]})
+        cases.append({"op": "retry", "text": t, "target": "ko", "allowed": ["ko"]})
     cases.append({"op": "tech", "lines": TEXTS[7].split("\n") + MSGS[4][0].splitlines()})
     return cases
 
@@ -136,6 +145,18 @@ def py_run(c):
         text, hits = E.clean(c["text"], set(), set(), rewrite=True, target=c["target"],
                              allowed=frozenset(c["allowed"]), rewriter=fake, max_lines=20)
         return [text, [[h[0], h[1]] for h in hits]]
+    if c["op"] == "retry":
+        import re
+        calls = []
+
+        def fake(lines, target, allowed, sample):   # unchanged first; marked words replaced on the second try
+            calls.append([list(lines), E.rewrite_instructions(target, allowed, sample, lines)])
+            return [re.sub("⟦[^⟧]*⟧", "그것", l) for l in lines]
+        E._REWRITE_CACHE.clear()
+        text, hits = E.clean(c["text"], set(), set(), rewrite=True, target=c["target"],
+                             allowed=frozenset(c["allowed"]), rewriter=fake, max_lines=20)
+        E._REWRITE_CACHE.clear()
+        return [text, [[h[0], h[1]] for h in hits], calls]
     if c["op"] == "tech":
         return sorted(E.technical_lines(c["lines"]))
     return None

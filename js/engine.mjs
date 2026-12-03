@@ -418,11 +418,23 @@ const HOST_TURN_RE = /^\s*\[(?:System|SYSTEM|IMPORTANT)\s*:/;
 const HOST_TAG_RE = /^[ \t]*\[\/?[A-Z][A-Z0-9]*(?:[ _-][A-Z0-9]+)+\b[^\]\r\n]{0,200}\][ \t]*\r?$/gm;
 // Hermes appends attached files and their warnings below the typed text, up to the end
 const HOST_FOOTER_RE = /^--- (?:Context Warnings|Attached Context) ---[ \t]*\r?$/m;
+// Hermes gateways put channel history above the user's message (Discord reply context and
+// recent channel messages, Slack threads) and start the message itself with this line.
+// The history holds the bot's own notices and other people's messages: not the user's words.
+const HOST_CHANNEL_RE = /^\[New message\][ \t]*\r?\n/m;
 
-/** The user's own words: drop host notices, attachments and this plugin's rule lines. */
+/** The channel history a gateway put above the user's message ("" when there is none). */
+export function channelContext(msg) {
+  const m = HOST_CHANNEL_RE.exec(msg || "");
+  return m ? msg.slice(0, m.index) : "";
+}
+
+/** The user's own words: drop host notices, channel history, attachments and this plugin's rule lines. */
 export function stripHostNotes(msg) {
-  if (HOST_TURN_RE.test(msg || "")) return "";
   msg = msg || "";
+  const channel = HOST_CHANNEL_RE.exec(msg);
+  if (channel) msg = msg.slice(channel.index + channel[0].length);
+  if (HOST_TURN_RE.test(msg)) return "";
   const footer = HOST_FOOTER_RE.exec(msg);
   if (footer) msg = msg.slice(0, footer.index);
   msg = msg.replace(HOST_NOTE_RE, "").replace(HOST_TAG_RE, "");
@@ -928,13 +940,27 @@ function cleanLineRaw(line, exempt, userCjk, final, kw) {
   return res;
 }
 
-export function rewriteInstructions(target, allowed, sample) {
+export const MARK_OPEN = "\u27e6";   // ⟦ ⟧ around the leaked words of a second try
+export const MARK_CLOSE = "\u27e7";
+
+/** ``lines``: the lines being sent; ⟦marked⟧ words add the rule for the marks. */
+export function rewriteInstructions(target, allowed, sample, lines = []) {
   const name = LANG_NAMES[target] ?? target;
   let text = `Each line mixes in words from other languages. Rewrite each line entirely in natural ${name}, translating every foreign word; same meaning. `;
   if (sample && !(target in LANG_NAMES)) text += `Target language = language of: ${head(sample, 120)}. `;
   const keepL = sortedArr([...allowed].filter((l) => l !== target));
   if (keepL.length) text += `Keep ${keepL.map((l) => LANG_NAMES[l] ?? l).join(", ")} text as is. `;
+  if (lines.some((l) => l.includes(MARK_OPEN))) {
+    text += `Words in ${MARK_OPEN}${MARK_CLOSE} are foreign: replace each with ${name} words of the same meaning (never just delete it) and drop the marks. `;
+  }
   return text + "Keep markdown, numbers, `code`, URLs, paths, names, ACRONYMS. Same line count and order, no numbering.";
+}
+
+/** ``line`` with each of ``words`` wrapped in ⟦ ⟧ (longest first, one pass). */
+export function markWords(line, words) {
+  const ws = [...new Set(words)].sort((x, y) => cpLen(y) - cpLen(x) || (x < y ? -1 : x > y ? 1 : 0));
+  const rx = new RegExp(ws.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+  return line.replace(rx, (m) => MARK_OPEN + m + MARK_CLOSE);
 }
 
 export const rewriteMaxTokens = (lines) => 64 + lines.reduce((n, l) => n + cpLen(l), 0) * 2;
@@ -1111,6 +1137,16 @@ function sentences(line) {
 const REWRITE_CACHE = new Map();
 const CACHE_MAX = 500;
 
+/** Tests only. */
+export function _clearRewriteCache() {
+  REWRITE_CACHE.clear();
+}
+
+function cachePut(key, value) {
+  if (!REWRITE_CACHE.has(key) && REWRITE_CACHE.size >= CACHE_MAX) REWRITE_CACHE.delete(REWRITE_CACHE.keys().next().value);
+  REWRITE_CACHE.set(key, value);
+}
+
 function prepare(opts) {
   const target = opts.target ?? "ko";
   const allowedIn = opts.allowed ? [...opts.allowed] : [];
@@ -1204,31 +1240,70 @@ export async function clean(text, opts = {}) {
       for (const [a, b] of plans[k]) todo.push(orig.slice(a, b));
     });
     todo = [...new Set(todo)].filter((u) => !REWRITE_CACHE.has(ck(u))).slice(0, o.maxLines);
-    if (todo.length && rewrite && rewriter) {
+    const debugFail = (what, exc) => {
+      if (typeof process !== "undefined" && process.env?.PURE_LANGUAGE_DEBUG) console.error(`[pure-language] ${what}:`, exc);
+    };
+    let answered = Boolean(rewrite && rewriter); // the model answered: a second try may help
+    let elapsed = 0;
+    if (todo.length && answered) {
       let got = [];
+      const started = Date.now();
       try {
         got = (await rewriter(todo, o.target, o.allowed, o.userText)) || [];
       } catch (exc) {
-        if (typeof process !== "undefined" && process.env?.PURE_LANGUAGE_DEBUG) {
-          console.error("[pure-language] rewriter failed:", exc);
-        }
+        debugFail("rewriter failed", exc);
       }
+      elapsed = (Date.now() - started) / 1000;
+      answered = got.length > 0;
       todo.forEach((u, k) => {
-        if (k < got.length && structureOk(u, got[k])) {
-          if (REWRITE_CACHE.size >= CACHE_MAX) REWRITE_CACHE.delete(REWRITE_CACHE.keys().next().value);
-          REWRITE_CACHE.set(ck(u), got[k]);
+        if (k < got.length && structureOk(u, got[k])) cachePut(ck(u), got[k]);
+      });
+    }
+    const accepted = (u, whole) => {
+      let gl = REWRITE_CACHE.get(ck(u));
+      gl = gl && strip(gl) ? (whole ? gl : strip(gl)) : null;
+      if (gl !== null && gl !== u && !cleanLine(gl, exempt, o.userCjk, true, kw).hits.some((h) => h[0].endsWith("mark"))) return gl;
+      return null;
+    };
+    // A small model often returns a short line unchanged; send those once more with the
+    // leaked words marked. Only after a quick answer: the second call must fit the hook limit.
+    if (answered && elapsed <= (opts.retryWithin ?? 3)) {
+      const again = new Map();
+      pending.forEach(([, , orig], k) => {
+        for (const [a, b] of plans[k]) {
+          const u = orig.slice(a, b);
+          if (again.has(u) || accepted(u, a === 0 && b === orig.length) !== null) continue;
+          const left = cleanLine(u, exempt, o.userCjk, true, kw).hits
+            .filter((h) => h[0].endsWith("mark") && h[1] && u.includes(h[1])).map((h) => h[1]);
+          if (left.length && !u.includes(MARK_OPEN) && !u.includes(MARK_CLOSE)) {
+            const m = markWords(u, left);
+            if (!REWRITE_CACHE.has(ck(m))) again.set(u, m); // tried before: do not ask again
+          }
         }
       });
+      const retry = [...again.entries()].slice(0, o.maxLines);
+      if (retry.length) {
+        let got = [];
+        try {
+          got = (await rewriter(retry.map((e) => e[1]), o.target, o.allowed, o.userText)) || [];
+        } catch (exc) {
+          debugFail("rewriter failed on the second try", exc);
+        }
+        retry.forEach(([u, m], k) => {
+          const g = k < got.length ? got[k] : undefined;
+          if (typeof g === "string") cachePut(ck(m), g);
+          if (typeof g === "string" && !g.includes(MARK_OPEN) && !g.includes(MARK_CLOSE) && structureOk(u, g)) cachePut(ck(u), g);
+        });
+      }
     }
     pending.forEach(([i, j, orig, cr], k) => {
       const cand = [];
       let pos = 0;
       let used = 0;
       for (const [a, b] of plans[k]) {
-        let gl = REWRITE_CACHE.get(ck(orig.slice(a, b)));
+        const gl = accepted(orig.slice(a, b), a === 0 && b === orig.length);
         cand.push(orig.slice(pos, a));
-        gl = gl && strip(gl) ? (a === 0 && b === orig.length ? gl : strip(gl)) : null;
-        if (gl !== null && gl !== orig.slice(a, b) && !cleanLine(gl, exempt, o.userCjk, true, kw).hits.some((h) => h[0].endsWith("mark"))) {
+        if (gl !== null) {
           cand.push(gl);
           used++;
         } else cand.push(orig.slice(a, b));

@@ -64,6 +64,8 @@ claude plugin install pure-language@pure-language
 # 코덱스 (설치 후 /hooks 에서 두 연결 지점을 신뢰 허용해야 동작)
 codex plugin marketplace add joowon-jang/pure-language
 codex plugin add pure-language@pure-language
+# 클로드 코드와 코덱스는 파이썬 3.8 이상이 필요합니다. python3, python, py -3 순서로 찾고,
+# 윈도의 마이크로소프트 스토어 안내용 python3/python은 건너뜁니다.
 
 # 오 마이 파이
 omp plugin install github:joowon-jang/pure-language
@@ -159,6 +161,10 @@ hermes config set auxiliary.pure_language_rewrite.model claude-haiku-4-5
 ```bash
 hermes config set auxiliary.pure_language_rewrite.reasoning_effort low
 ```
+
+작은 모델은 짧은 문장을 고치지 않고 그대로 돌려줄 때가 있습니다. 첫 답이 3초 안에 왔다면, 그대로 돌아온 문장을 섞인 단어에 표시를 붙여(`⟦Such⟧⟦ように⟧`) 한 번 더 보냅니다. 그러면 모델이 그 단어를 옮깁니다. 그래도 고쳐지지 않은 문장은 답변이 그대로 나가더라도 기록에 남깁니다(`log`를 켠 경우).
+
+디스코드와 슬랙에서는 헤르메스가 채널의 앞선 대화(답장한 메시지, 최근 메시지, 봇의 안내문)를 사용자 메시지 위에 붙입니다. 사용자의 말은 `[New message]` 뒤만 봅니다. 앞선 대화는 답변 언어를 정하거나 허용 언어를 넓히지 않고, 답변에서 그대로 인용할 때만 예외로 둡니다.
 
 오픈코드(v2), 클로드 코드, 코덱스는 답변을 바꿔치기할 수 없습니다. 그래서 대화 중인 모델에게 직접 다시 쓰게 하고, 고를 다시 쓰기 모델이 따로 없습니다.
 

@@ -110,7 +110,7 @@ export function _resetPause() {
 export function makeRewriter(complete, cfg) {
   return async (lines, target, allowed, sample) => {
     if (Date.now() < pausedUntil) throw new Error("model rewrites paused after a failure");
-    const system = E.rewriteInstructions(target, allowed, sample) +
+    const system = E.rewriteInstructions(target, allowed, sample, lines) +
       ' Reply with JSON only: {"lines": ["..."]}, one string per input line.';
     const user = E.numberLines(lines);
     const ac = new AbortController();
@@ -200,9 +200,12 @@ export async function cleanAnswer(text, turn, cfg, rewriter) {
     return { text: out, hits: local.hits, left: unresolvedHits(local.hits) };
   }
   let failed = false;
+  let answered = false; // a later call (the second try) may fail after one that answered
   const guarded = async (...a) => {
     try {
-      return await rewriter(...a);
+      const got = await rewriter(...a);
+      answered = true;
+      return got;
     } catch (exc) {
       failed = true;
       debug("rewrite failed:", exc && exc.message ? exc.message : exc);
@@ -210,7 +213,7 @@ export async function cleanAnswer(text, turn, cfg, rewriter) {
     }
   };
   const r = await E.clean(text, { ...opts, rewriter: guarded, mark: false });
-  if (failed || E.wrongLanguage(r.text, turn.target, turn.allowed)) {
+  if ((failed && !answered) || E.wrongLanguage(r.text, turn.target, turn.allowed)) {
     // nothing usable came back: rule fixes only
     const out = cfg.mark ? E.cleanLocal(text, opts, true).text : local.text;
     return { text: out, hits: local.hits, left: unresolvedHits(local.hits) };

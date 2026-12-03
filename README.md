@@ -167,8 +167,12 @@ codex plugin add pure-language@pure-language
 
 Codex does not run plugin hooks until you trust them: open `/hooks` in the CLI
 (or **Settings › Hooks** in the desktop app) and trust both `pure-language`
-hooks. The Claude Code and Codex hooks run `python3`, falling back to `python`;
-Python 3.8+ must be on `PATH`.
+hooks. The Claude Code and Codex hooks start `hooks/run.sh`, which runs the first
+working Python 3.8+ among `python3`, `python` and `py -3`, then the usual Windows
+install folders (python.org, uv). The Microsoft Store placeholders for `python3` and
+`python` are skipped, so they no longer fail every hook with "Python was not found".
+With no Python at all, Claude Code shows one notice and the checks stay off. Where
+there is no `sh`, the hooks fall back to `python3`, then `python`.
 
 ### Oh My Pi
 
@@ -283,6 +287,16 @@ disable it, Hermes steps up to its lowest level). A rewrite is a short, format-p
 edit, and a reasoning model left at its default effort thinks first: a local Qwen at `xhigh`
 took 77 s for one line and missed the deadline every time. To turn reasoning back on, set
 `hermes config set auxiliary.pure_language_rewrite.reasoning_effort low`.
+
+A small model sometimes returns a short line unchanged. When the first answer came back
+within 3 seconds, the plugin sends such a line once more with its leaked words marked
+(`⟦Such⟧⟦ように⟧`), and the model translates them. A line that still leaks is logged
+(with `log` on) even when the answer goes out unchanged.
+
+On Discord and Slack, Hermes puts the channel history (the replied-to message, recent
+messages, the bot's own notices) above your message. Only the text after `[New message]`
+counts as yours: the history does not decide or widen the answer language, though the
+answer may still quote it.
 
 ## Cost
 

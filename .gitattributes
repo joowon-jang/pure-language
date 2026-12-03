@@ -1,0 +1,2 @@
+# hooks/run.sh runs under sh: a CRLF checkout (core.autocrlf) would break it
+*.sh text eol=lf

@@ -187,7 +187,7 @@ def _call_model(lines, target, allowed, sample):
         return None
     kwargs = {"task": _TASK} if task_ok else {}
     result = llm.complete_structured(
-        instructions=E.rewrite_instructions(target, allowed, sample),
+        instructions=E.rewrite_instructions(target, allowed, sample, lines),
         input=[{"type": "text", "text": E.number_lines(lines)}],
         json_schema=E.REWRITE_SCHEMA,
         schema_name="pure_language.lines",
@@ -207,7 +207,8 @@ def _on_pre_llm(session_id="", user_message="", turn_id=None, **kwargs):
     default_lang = _CFG["default_language"]
     clean_msg = E.strip_host_notes(msg)
     footer = E._HOST_FOOTER_RE.search(msg)
-    attached = msg[footer.start():][:_TOOL_MAX] if footer else ""
+    # attached files and the channel history above the message: the answer may quote them
+    attached = ((msg[footer.start():] if footer else "") + "\n" + E.channel_context(msg)).strip()[:_TOOL_MAX]
     new_words = [w.lower() for w in re.findall(r"[A-Za-z]{2,}", clean_msg)]
     new_cjk = set(E._CJK_RE.findall(clean_msg)) | set(E._HANGUL_RUN.findall(clean_msg))
     req_langs = E.requested_languages(msg)
@@ -508,9 +509,10 @@ def _on_transform(response_text="", session_id="", turn_id=None, **kwargs):
             if len(leaked) > 200:
                 for k in list(leaked)[:-100]:
                     leaked.pop(k, None)
+    # leaks that stayed (the model could not fix them) are logged too, though nothing changed
+    E.write_log(_log_path(), session_id, [("[%s] %s" % (st["target"], h[0]),) + tuple(h[1:]) for h in hits])
     if text == response_text:
         return None
-    E.write_log(_log_path(), session_id, [("[%s] %s" % (st["target"], h[0]),) + tuple(h[1:]) for h in hits])
     log.info("pure-language: %d fix(es) in final answer (target=%s)", len(hits), st["target"])
     return text
 

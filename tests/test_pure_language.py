@@ -969,7 +969,7 @@ class Regressions2(unittest.TestCase):
         sent = []
         row = "| 항목 | " + "a " * 45 + "tricky한 설정과 one week 걸리는 긴 행입니다 |"
         E.clean(row, target="ko", rewriter=lambda ls, *a: (sent.extend(ls), [l.replace("tricky한", "까다로운") for l in ls])[1])
-        self.assertEqual(sent, [row])
+        self.assertEqual(sent[0], row)   # whole row; sent[1] is the second try of what stayed
 
     def test_gloss_records_hit_without_model_call_and_contractions(self):
         calls = []
@@ -1215,6 +1215,211 @@ class RewriterContextAndEmailFallback(unittest.TestCase):
         )
         self.assertEqual(seen, ["예약 작업이 지메일收件함을 읽기 전용으로 스캔합니다."])
         self.assertEqual(out_rw, "예약 작업이 지메일 받은편지함을 읽기 전용으로 스캔합니다.")
+
+
+# The Discord answer of 2026-12-03 18:29 (dodo): the user wrote "등록 2" in reply to a bot message,
+# and the gateway put the channel history (English shutdown and cron notices) above it.
+_DISCORD_MSG = (
+    "[Context around the replied-to message]\n"
+    "[hermes [bot]] ⚠️ Hermes is shutting down — your current task will be interrupted. When it is back "
+    "online, send any message and I'll try to pick up where we left off.\n"
+    "[hermes [bot]] ⚠️ Cron 'gmail-commit' failed: Script execution failed: [WinError 5] 액세스가 거부되었습니다. "
+    "See the full run with `hermes cron runs 19684cb3ff15`; run it again with `hermes cron run 19684cb3ff15`, "
+    "edit it with `hermes cron edit 19684cb3ff15`, or pause it with `hermes cron pause 19684cb3ff15`.\n"
+    "[hermes [bot]] 🦤 **도도** — 약속 브리핑 · 2. **12/7(월) 17:00** — **株式会社MINOSYS(MINOSYS 주식회사) 1차 면접**\n"
+    "\n[New message]\n등록 2")
+_SUCH_LINE = ("참고: 방금 등록이 한 번 막혔어 — 캘린더库里 의존 패키지를 크론 실행 환경이 못 찾았거든. "
+              "스크립트에 경로를 박아서 다시는 안 Suchように 고쳐놨으니 다음부터는 그냥 등록돼.")
+
+
+class ChannelHistory(unittest.TestCase):
+    """Channel history above the message is the host's, not the user's words."""
+
+    def test_history_does_not_allow_english(self):
+        self.assertEqual(E.strip_host_notes(_DISCORD_MSG), "등록 2")
+        self.assertTrue(E.channel_context(_DISCORD_MSG).startswith("[Context around the replied-to message]"))
+        self.assertEqual(E.channel_context("등록 2"), "")
+        self.assertEqual(E.resolve_turn({}, "d", _DISCORD_MSG, default="ko"), ("ko", frozenset({"ko"}), False))
+        # with English allowed, "Such" (not glued to Hangul) was not even found
+        hits = E.leaks(_SUCH_LINE, target="ko", allowed=frozenset({"ko"}))
+        self.assertIn("Such", [h[1] for h in hits])
+
+    def test_hermes_keeps_history_quotable_only(self):
+        H._on_pre_llm(session_id="ch", user_message=_DISCORD_MSG, turn_id="CH1")
+        st = H._STATE[("turn", "CH1")]
+        self.assertEqual(st["allowed"], frozenset({"ko"}))
+        self.assertNotIn("shutting", st["user"])            # bot words are not the user's words
+        self.assertIn("19684cb3ff15", st["attached"])        # but the answer may quote the history
+        H._STATE.pop(("turn", "CH1"), None)
+
+    def test_user_text_without_history_unchanged(self):
+        msg = "참고용으로 붙여줄게.\nI now have thorough information. Let me compose the answer.\n\n이런 식이야"
+        self.assertEqual(E.channel_context(msg), "")
+        self.assertIn("en", E.resolve_turn({}, "u", msg, default="ko")[1])
+
+
+class SecondTry(unittest.TestCase):
+    """A line the model returns unchanged is sent once more with its leaked words marked."""
+
+    def setUp(self):
+        E._REWRITE_CACHE.clear()
+
+    def tearDown(self):
+        E._REWRITE_CACHE.clear()
+
+    @staticmethod
+    def echo_then_fix(calls):
+        def rw(lines, target, allowed, sample):
+            calls.append((list(lines), E.rewrite_instructions(target, allowed, sample, lines)))
+            if not any(E.MARK_OPEN in l for l in lines):
+                return list(lines)                       # first try: unchanged, as the local model did
+            return [l.replace("안 ⟦Such⟧⟦ように⟧", "그런 일이 없도록").replace("⟦one week⟧", "일주일") for l in lines]
+        return rw
+
+    def test_unchanged_line_is_marked_and_fixed(self):
+        calls = []
+        line = "스크립트에 경로를 박아서 다시는 안 Suchように 고쳐놨으니 다음부터는 그냥 등록돼."
+        out, hits = E.clean(line, target="ko", allowed=frozenset({"ko"}), rewriter=self.echo_then_fix(calls))
+        self.assertEqual(out, "스크립트에 경로를 박아서 다시는 그런 일이 없도록 고쳐놨으니 다음부터는 그냥 등록돼.")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][0], ["스크립트에 경로를 박아서 다시는 안 ⟦Such⟧⟦ように⟧ 고쳐놨으니 다음부터는 그냥 등록돼."])
+        self.assertNotIn("⟦", calls[0][1])                   # the mark rule only when marks are sent
+        self.assertIn("never just delete", calls[1][1])
+        self.assertIn("rewritten", [h[0] for h in hits])
+        # the same line later: fixed from the cache, no model call
+        calls.clear()
+        self.assertEqual(E.clean(line, target="ko", allowed=frozenset({"ko"}), rewriter=self.echo_then_fix(calls))[0], out)
+        self.assertEqual(calls, [])
+
+    def test_sentence_of_long_line(self):
+        calls = []
+        out, _ = E.clean(_SUCH_LINE, target="ko", allowed=frozenset({"ko"}), rewriter=self.echo_then_fix(calls))
+        self.assertIn("다시는 그런 일이 없도록 고쳐놨으니", out)
+        self.assertEqual(len(calls[0][0]), 2)                # both leaking sentences went first
+        # only the one the rules cannot fix goes again (库里 has a reading the rules apply)
+        self.assertEqual(calls[1][0], ["스크립트에 경로를 박아서 다시는 안 ⟦Such⟧⟦ように⟧ 고쳐놨으니 다음부터는 그냥 등록돼."])
+
+    def test_no_second_try_when_failed_slow_or_tried(self):
+        line = "반영까지 보통 one week 정도 걸립니다."
+        calls = []
+        E.clean(line, target="ko", rewriter=lambda ls, *a: (calls.append(ls), None)[1])
+        self.assertEqual(len(calls), 1)                      # no answer: the route is down, do not ask again
+        calls = []
+        E.clean(line, target="ko", rewriter=self.echo_then_fix(calls), retry_within=-1)
+        self.assertEqual(len(calls), 1)                      # slow first answer: no time for a second
+        E._REWRITE_CACHE.clear()
+        calls = []
+        stubborn = lambda ls, *a: (calls.append(ls), list(ls))[1]
+        self.assertEqual(E.clean(line, target="ko", rewriter=stubborn)[0], line)
+        self.assertEqual(len(calls), 2)
+        E.clean(line, target="ko", rewriter=stubborn)
+        self.assertEqual(len(calls), 2)                      # both tries cached: no model call
+
+    def test_marks_left_in_reply_are_rejected(self):
+        calls = []
+        line = "반영까지 보통 one week 정도 걸립니다."
+        out, _ = E.clean(line, target="ko", rewriter=lambda ls, *a: (calls.append(ls), list(ls))[1])
+        self.assertEqual(out, line)
+        self.assertEqual(calls[1], ["반영까지 보통 ⟦one week⟧ 정도 걸립니다."])
+
+    def test_mark_words(self):
+        self.assertEqual(E._mark_words("a one week and week", ["week", "one week"]), "a ⟦one week⟧ and ⟦week⟧")
+
+
+class HermesSecondTryAndLog(unittest.TestCase):
+    def setUp(self):
+        E._REWRITE_CACHE.clear()
+        H._BREAKER.update(until=0.0, fails=0)
+        self.saved = (H._CTX, H._call_model, H._CFG["log"])
+
+    def tearDown(self):
+        H._CTX, H._call_model = self.saved[:2]
+        H._CFG["log"] = self.saved[2]
+        H._BREAKER.update(until=0.0, fails=0)
+        E._REWRITE_CACHE.clear()
+
+    def test_discord_answer_fixed(self):
+        class Ctx:
+            llm = object()
+        H._CTX = Ctx()
+        calls = []
+        H._call_model = SecondTry.echo_then_fix(calls)
+        H._on_pre_llm(session_id="dc", user_message=_DISCORD_MSG, turn_id="DC1")
+        out = H._on_transform(response_text=_SUCH_LINE, session_id="dc", turn_id="DC1")
+        self.assertIn("다시는 그런 일이 없도록 고쳐놨으니", out)
+        self.assertNotIn("Keep English", calls[0][1])         # English is not allowed in this turn
+
+    def test_unfixed_leak_is_logged(self):
+        class Ctx:
+            llm = object()
+        H._CTX = Ctx()
+        H._call_model = lambda lines, *a: list(lines)        # the model never changes anything
+        H._CFG["log"] = True
+        path = H._log_path()
+        if os.path.exists(path):
+            os.remove(path)
+        H._on_pre_llm(session_id="lg", user_message="언제 반영돼?", turn_id="LG1")
+        self.assertIsNone(H._on_transform(response_text="반영까지 보통 one week 정도 걸립니다.",
+                                          session_id="lg", turn_id="LG1"))
+        with open(path, encoding="utf-8") as fh:
+            self.assertIn("en-phrase-mark\tone week", fh.read())
+
+
+class HookLauncher(unittest.TestCase):
+    """hooks/run.sh finds a real Python; python3/python may be Windows Store stubs."""
+
+    def test_hooks_use_launcher_with_fallback(self):
+        with open(os.path.join(ROOT, "hooks", "hooks.json"), encoding="utf-8") as fh:
+            hooks = json.load(fh)["hooks"]
+        for event, arg in (("UserPromptSubmit", "prompt"), ("Stop", "stop")):
+            cmd = hooks[event][0]["hooks"][0]["command"]
+            self.assertTrue(cmd.startswith('sh "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh" %s || python3 ' % arg), cmd)
+        with open(os.path.join(ROOT, "hooks", "run.sh"), "rb") as fh:
+            self.assertNotIn(b"\r", fh.read())
+        with open(os.path.join(ROOT, ".gitattributes"), encoding="utf-8") as fh:
+            self.assertIn("*.sh text eol=lf", fh.read())
+
+    def run_sh(self, event, payload, env):
+        import shutil
+        sh = shutil.which("sh")
+        if not sh:
+            self.skipTest("no sh")
+        p = subprocess.run([sh, os.path.join(ROOT, "hooks", "run.sh"), event], input=json.dumps(payload).encode(),
+                           capture_output=True, env=env, timeout=60)
+        self.assertEqual(p.returncode, 0)
+        return p.stdout.decode("utf-8").strip(), p.stderr.decode("utf-8", "replace")
+
+    def test_stub_pythons_are_skipped(self):
+        # a folder whose python3 and python fail like the Store stubs, then the real one by path
+        stubs = tempfile.mkdtemp(prefix="pl-stubs-")
+        for name in ("python3", "python"):
+            with open(os.path.join(stubs, name), "w", newline="\n") as fh:
+                fh.write("#!/bin/sh\necho 'Python was not found; run without arguments to install' >&2\nexit 49\n")
+            os.chmod(os.path.join(stubs, name), 0o755)
+        real = tempfile.mkdtemp(prefix="pl-real-")
+        with open(os.path.join(real, "py"), "w", newline="\n") as fh:
+            fh.write('#!/bin/sh\n[ "$1" = -3 ] && shift\nexec "%s" "$@"\n' % sys.executable.replace("\\", "/"))
+        os.chmod(os.path.join(real, "py"), 0o755)
+        data = tempfile.mkdtemp(prefix="pl-data-")
+        env = dict(os.environ, PATH=stubs + os.pathsep + real + os.pathsep + "/usr/bin" + os.pathsep + "/bin",
+                   HOME=tempfile.mkdtemp(prefix="pl-home-"), CLAUDE_PLUGIN_DATA=data, CLAUDE_CONFIG_DIR=data)
+        env.pop("PLUGIN_ROOT", None)
+        out, err = self.run_sh("prompt", {"session_id": "sh1", "prompt": "면접은 몇 번 하나요?"}, env)
+        self.assertNotIn("Python was not found", err)
+        self.assertIn("한국어로 쓴다", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+
+    def test_no_python_says_so_once(self):
+        data = tempfile.mkdtemp(prefix="pl-data-")
+        env = dict(os.environ, PATH="/usr/bin" + os.pathsep + "/bin", HOME=tempfile.mkdtemp(prefix="pl-home-"),
+                   CLAUDE_PLUGIN_DATA=data)
+        env.pop("PLUGIN_ROOT", None)
+        import shutil
+        if shutil.which("python3", path=env["PATH"]) or shutil.which("python", path=env["PATH"]):
+            self.skipTest("a Python is on the base PATH")
+        out, _ = self.run_sh("stop", {}, env)
+        self.assertIn("no working Python", json.loads(out)["systemMessage"])
+        self.assertEqual(self.run_sh("stop", {}, env)[0], "{}")
+        self.assertEqual(self.run_sh("prompt", {}, env)[0], "")
 
 
 if __name__ == "__main__":
