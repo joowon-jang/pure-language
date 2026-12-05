@@ -1813,7 +1813,13 @@ class HookLauncher(unittest.TestCase):
         # a remembered Python that is gone falls back to the search
         os.remove(os.path.join(real, "py"))
         out, _ = self.run_sh("stop", {"session_id": "sh1"}, env)
-        self.assertIn("no working Python", out)
+        import shutil
+        if shutil.which("python3", path=env["PATH"]) or shutil.which("python", path=env["PATH"]):
+            # Linux has a Python in /usr/bin: the search finds it and remembers it instead
+            with open(os.path.join(data, "python-path"), encoding="utf-8") as fh:
+                self.assertNotIn(os.path.basename(real), fh.read())
+        else:
+            self.assertIn("no working Python", out)
 
     def test_no_python_says_so_once(self):
         data = tempfile.mkdtemp(prefix="pl-data-")
