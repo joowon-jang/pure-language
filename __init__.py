@@ -214,11 +214,13 @@ def _on_pre_llm(session_id="", user_message="", turn_id=None, **kwargs):
     req_langs = E.requested_languages(msg)
     with _LOCK:
         target, allowed, skip = E.resolve_turn(_MEMO, key, msg, default=default_lang)
-        # words the user typed anywhere in this session (gufo, product names) are theirs to use
+        # words the user typed in their own sentences anywhere in this session (gufo, product
+        # names) are theirs to use; a pasted log or code block lends its words to this turn only
         seen = _MEMO.setdefault("user_words", {})
         words = seen.setdefault(key, set())
+        turn_words = words | set(new_words)
         if len(words) < 2000:
-            for w in new_words:
+            for w in E.own_words(clean_msg):
                 words.add(w)
                 if len(words) >= 2000:
                     break
@@ -228,7 +230,7 @@ def _on_pre_llm(session_id="", user_message="", turn_id=None, **kwargs):
         st = {
             "skip": skip, "target": target, "allowed": allowed,
             "text": clean_msg[:4000], "attached": attached, "at": time.time(),
-            "user": set(words), "user_cjk": new_cjk,
+            "user": turn_words, "user_cjk": new_cjk,
         }
         # progress notes of earlier turns in the wrong language: the model copies its own habit
         st["note_leak"] = not skip and _history_notes_off(kwargs.get("conversation_history"), target, allowed)

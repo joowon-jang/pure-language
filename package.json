@@ -70,6 +70,8 @@
     ]
   },
   "scripts": {
-    "test": "node --test tests/js/"
+    "test": "node --test tests/js/",
+    "test:py": "python -m unittest tests.test_pure_language && python tests/parity.py && python tests/check_manifests.py",
+    "test:all": "npm test && npm run test:py"
   }
 }

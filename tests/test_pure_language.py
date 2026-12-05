@@ -3,6 +3,7 @@
     python -m unittest discover -s tests        # from the repository root
 """
 import contextvars
+import hashlib
 import importlib.util
 import json
 import os
@@ -950,6 +951,20 @@ class CliHooks(unittest.TestCase):
         out = self.run_hook("prompt", {"session_id": "c2", "prompt": "연봉 협상 팁 알려줘"}, env)
         self.assertIn("English", out["hookSpecificOutput"]["additionalContext"])
 
+    def test_display_batch_is_fixed_while_its_state_is_held_open(self):
+        # Claude Code runs the display hook of the next batch while one is still rewriting.
+        # On Windows a save fails while another process has the state file open; the batch
+        # must still be shown fixed (it used to be shown as written).
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude()}
+        self.run_hook("prompt", {"session_id": "lk", "prompt_id": "p1", "prompt": "검토 결과 알려줘"}, env)
+        self.assertIsNone(self._display("lk", "검토를 마쳤습니다.\n", env))
+        name = "display-%s.json" % hashlib.sha1(b"lk").hexdigest()[:16]
+        with open(os.path.join(self.data, name), encoding="utf-8"):     # another hook reading it
+            out = self._display("lk", "보통 one week 걸립니다.\n", env, index=1)
+        self.assertEqual(out["hookSpecificOutput"]["displayContent"], "보통 일주일 걸립니다.\n")
+        self.assertEqual([f for f in os.listdir(self.data) if f.endswith(".tmp")], [])
+
 
 class SentenceEndWords(unittest.TestCase):
     def test_word_before_period_is_checked(self):
@@ -1764,6 +1779,95 @@ class HookLauncher(unittest.TestCase):
         self.assertIn("no working Python", json.loads(out)["systemMessage"])
         self.assertEqual(self.run_sh("stop", {}, env)[0], "{}")
         self.assertEqual(self.run_sh("prompt", {}, env)[0], "")
+
+
+class LanguageSetting(unittest.TestCase):
+    def test_regional_codes_names_and_aliases_become_table_codes(self):
+        for value, code in [("ko-KR", "ko"), ("pt_BR", "pt"), ("zh-Hant-TW", "zh"), ("Korean", "ko"),
+                            ("한국어", "ko"), ("日本語", "ja"), ("jp", "ja"), ("iw", "he"), ("nb", "no"),
+                            (" KO ", "ko"), ("xx", "en"), ("xx-YY", "en"), ("", "en"), (None, "en"), (3, "en")]:
+            self.assertEqual(E.normalize_language(value), code, value)
+            self.assertEqual(S.load([], inline={"default_language": value})["default_language"],
+                             "en" if value is None else code, value)
+
+    def test_regional_default_does_not_flag_a_reply_in_that_language(self):
+        target, allowed, _ = E.resolve_turn({}, "s", "ok", default=S.load([], inline={"default_language": "ko-KR"})["default_language"])
+        self.assertEqual(target, "ko")
+        self.assertIsNone(E.wrong_language("설정 파일을 확인했고 문제는 없습니다. 다음 단계로 진행하겠습니다.",
+                                           target, allowed, min_letters=12))
+
+
+class OwnWords(unittest.TestCase):
+    def test_only_the_users_own_sentences(self):
+        msg = ("gufo가 왜 느리지? `fastmode` 설정도 봐줘\n```\nconnection refused by remote server\n```\n"
+               "[2026-12-06 10:00:01] ERROR timeout waiting for socket\n> quoted english text\n"
+               "PS C:\\work> npm run build\nbuild failed with exit code 1\nhttps://example.com/docs/page 참고")
+        self.assertEqual(E.own_words(msg), ["gufo", "fastmode"])
+
+    def test_pasted_words_are_allowed_this_turn_only(self):
+        d, h = tempfile.mkdtemp(prefix="pl-ow-"), tempfile.mkdtemp(prefix="pl-owh-")
+        with open(os.path.join(h, "pure-language.json"), "w", encoding="utf-8") as fh:
+            json.dump({"default_language": "ko"}, fh)
+        env = dict(os.environ, CLAUDE_PLUGIN_DATA=d, CLAUDE_CONFIG_DIR=h)
+
+        def run_hook(ev, payload):
+            p = subprocess.run([sys.executable, os.path.join(ROOT, "hooks", "run.py"), ev],
+                               input=json.dumps(payload).encode("utf-8"), capture_output=True, env=env, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+            out = p.stdout.decode("utf-8").strip()
+            return json.loads(out) if out else None
+
+        run_hook("prompt", {"session_id": "ow", "prompt": "gufo에서 이 오류가 나와. 왜 그럴까?\n```\nconnection refused by remote server\n```"})
+        stop = {"session_id": "ow", "stop_hook_active": False}
+        # this turn may quote the pasted error
+        self.assertIsNone(run_hook("stop", dict(stop, last_assistant_message="connection 오류는 서버가 꺼져 있어서 납니다.")))
+        run_hook("prompt", {"session_id": "ow", "prompt": "고쳐줘."})
+        # the next turn: the pasted words are no longer the user's, their own word still is
+        self.assertIsNone(run_hook("stop", dict(stop, last_assistant_message="gufo 설정을 고쳤습니다.")))
+        res = run_hook("stop", dict(stop, last_assistant_message="connection 설정을 고쳤습니다."))
+        self.assertEqual(res["decision"], "block")
+        self.assertIn("connection", res["reason"])
+
+
+class StateFileOnWindows(unittest.TestCase):
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("pl_run_hook", os.path.join(ROOT, "hooks", "run.py"))
+        self.run_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.run_mod)
+        self.dir = tempfile.mkdtemp(prefix="pl-wj-")
+
+    def test_swap_retries_while_another_process_reads(self):
+        path = os.path.join(self.dir, "s.json")
+        real, calls = os.replace, []
+
+        def flaky(src, dst):
+            calls.append(1)
+            if len(calls) < 3:
+                raise PermissionError(13, "in use")
+            real(src, dst)
+        self.run_mod.os.replace = flaky
+        try:
+            self.run_mod._write_json(path, {"a": 1})
+        finally:
+            self.run_mod.os.replace = real
+        self.assertEqual(len(calls), 3)
+        with open(path, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), {"a": 1})
+
+    def test_gives_up_without_leaving_the_temporary_file(self):
+        path = os.path.join(self.dir, "t.json")
+
+        def locked(src, dst):
+            raise PermissionError(13, "in use")
+        real = os.replace
+        self.run_mod.os.replace = locked
+        try:
+            with self.assertRaises(PermissionError):
+                self.run_mod._write_json(path, {"a": 1})
+        finally:
+            self.run_mod.os.replace = real
+        self.assertEqual(os.listdir(self.dir), [])
 
 
 if __name__ == "__main__":

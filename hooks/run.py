@@ -68,12 +68,42 @@ def _load(session):
         return {}
 
 
-def _save(session, data):
-    path = _state_file(session)
+def _write_json(path, data):
+    """Write through a temporary file so a reader never sees half a file. On Windows the
+    swap fails while another process has the file open (Claude Code runs the display hook
+    of the next batch while one is still rewriting; a virus scanner opens new files):
+    retry for up to about 1.5 s."""
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False)
-    os.replace(tmp, path)
+    for delay in (0.02, 0.05, 0.1, 0.2, 0.4, 0.7, 0):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if not delay:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
+            time.sleep(delay)
+
+
+def _store(path, data):
+    """Save hook state, never failing the hook: what the hook adds or shows now matters
+    more than the state it keeps (a failed save used to show a batch unfixed)."""
+    try:
+        _write_json(path, data)
+        return True
+    except OSError as exc:
+        sys.stderr.write("pure-language: state not saved: %s\n" % exc)
+        return False
+
+
+def _save(session, data):
+    if not _store(_state_file(session), data):
+        return
     # prune sessions idle for more than a week
     cutoff = time.time() - 7 * 86400
     for name in os.listdir(_data_dir()):
@@ -103,9 +133,11 @@ def on_prompt(data, codex):
     # A host-only message (Claude Code's background-job notice, absorbed mid-turn) is not
     # a new request: keep the user's turn so the Stop check still sees what they asked.
     if clean_msg or not st.get("turn"):
-        words = list(dict.fromkeys([*st.get("user_words", []),
-                                    *(w.lower() for w in re.findall(r"[A-Za-z]{2,}", clean_msg))]))[:2000]
-        st.update(user_words=words, turn={
+        # every word of this message is allowed in this turn's answer; only the user's own
+        # sentences (not pasted logs or code) carry over to later turns
+        kept = st.get("user_words", [])
+        words = list(dict.fromkeys([*(w.lower() for w in re.findall(r"[A-Za-z]{2,}", clean_msg)), *kept]))[:4000]
+        st.update(user_words=list(dict.fromkeys([*kept, *E.own_words(clean_msg)]))[:2000], turn={
             "target": target, "allowed": sorted(allowed), "skip": skip, "text": clean_msg[:4000],
             "user": words,
             "user_cjk": sorted(set(E._CJK_RE.findall(clean_msg)) | set(E._HANGUL_RUN.findall(clean_msg)))[:400],
@@ -341,11 +373,7 @@ def _display_load(session):
 
 
 def _display_save(session, ds):
-    path = _display_file(session)
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(ds, fh, ensure_ascii=False)
-    os.replace(tmp, path)
+    _store(_display_file(session), ds)
 
 
 def _display_done(session, wait=45.0):

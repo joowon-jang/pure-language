@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Settings: `default_language` is normalized to one of the 54 codes. A regional code (`ko-KR`, `pt_BR`), a language name (`Korean`, `한국어`, `日本語`) or a common alias (`jp`, `kr`, `iw`, `nb`) is read as its code; anything else falls back to `en`. An unknown value such as `ko-KR` used to become the target as written, so a reply in Korean was taken for a reply in the wrong language.
+Pi / Oh My Pi / OpenClaw / OpenCode / DeepSeek Harness: model rewrites pause for 2 minutes after two failures in a row (an error, a timeout or a reply that is not the expected JSON), as in Hermes and Claude Code. One failure used to pause rewrites in every session for 10 minutes.
+All hosts: only the words of the user's own sentences stay allowed in later turns. Words of a pasted block, a code block, terminal or log lines, a `>` quote, a URL or a path are allowed in that turn's answer only; a pasted English log used to exempt its words for the rest of the session.
+Claude Code (Windows): batches of an answer were shown untranslated. Claude Code runs the display hook of the next batch while one is still rewriting, and on Windows saving the state fails while another process has the file open ("PermissionError [WinError 5]"); the hook stopped before the rewrite, so the batch was shown as written. Saving now retries for up to about 1.5 s, and a state that still cannot be saved no longer stops any hook: the batch is shown fixed, and the turn's rule and corrections are still added.
+Development: GitHub Actions runs the JavaScript tests, the Python tests, `tests/parity.py` and the new `tests/check_manifests.py` (JSON and `plugin.yaml` parse, all manifests carry one version, `default_language` choices match the engine's languages) on Linux and Windows with Python 3.8 and 3.13. `npm run test:py` and `npm run test:all` run the Python side locally.
+
 ## 0.3.7
 
 Hermes: `plugin.yaml` did not parse since 0.3.4 (a `: ` inside the unquoted `tool_reminder` description), so Hermes refused to install or update the plugin ("mapping values are not allowed here") and stayed on 0.3.3. The description is quoted, and a test checks that no plain value in `plugin.yaml` holds `: ` or ` #`.

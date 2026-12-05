@@ -233,6 +233,26 @@ const STOP = Object.fromEntries(
   Object.entries(LANGS).filter(([, v]) => v[4]).map(([k, v]) => [k, set(pySplitWs(v[4]))]),
 );
 const ALIASES = Object.fromEntries(Object.entries(LANGS).map(([k, v]) => [k, [v[0], v[1], ...v[2]]]));
+// codes people write for a language that are not its ISO 639-1 code
+const CODE_ALIASES = {
+  jp: "ja", kr: "ko", cn: "zh", iw: "he", in: "id", nb: "no", nn: "no",
+  fil: "tl", kor: "ko", jpn: "ja", zho: "zh", chi: "zh", eng: "en",
+};
+const NAME_TO_CODE = new Map();
+for (const [k, names] of Object.entries(ALIASES)) for (const n of names) NAME_TO_CODE.set(n.toLowerCase(), k);
+
+/** A language setting as one of the table's codes: "ko-KR" and "ko_kr" → "ko", "korean"
+ * and "한국어" → "ko", "jp" → "ja". Anything else is ``def``: an unknown code would make
+ * every reply look like the wrong language. (Mirrors core.normalize_language.) */
+export function normalizeLanguage(value, def = "en") {
+  if (typeof value !== "string" || !value.trim()) return def;
+  const v = value.trim().toLowerCase();
+  if (Object.hasOwn(LANGS, v)) return v;
+  if (Object.hasOwn(CODE_ALIASES, v)) return CODE_ALIASES[v];
+  if (NAME_TO_CODE.has(v)) return NAME_TO_CODE.get(v);
+  const head = v.split(/[-_]/, 1)[0];
+  return head !== v ? normalizeLanguage(head, def) : def;
+}
 const SCRIPT_RANGES = T.SCRIPT_RANGES;
 const SCRIPT_RE = Object.fromEntries(Object.entries(SCRIPT_RANGES).map(([s, r]) => [s, new RegExp(`[${r}]+`, "g")]));
 const SCRIPT_DEFAULT = T.SCRIPT_DEFAULT;
@@ -1378,6 +1398,16 @@ export function userTokens(msg) {
     userWords: new Set(findAll(/[A-Za-z]{2,}/, msg).map((m) => m[0].toLowerCase())),
     userCjk: new Set([...findAll(CJK_RE, msg), ...findAll(HANGUL_RUN, msg)].map((m) => m[0])),
   };
+}
+
+/** Latin words (lowercase) of the user's own sentences: what stays allowed in later
+ * turns. Pasted blocks, code blocks, terminal and log lines, quotes, URLs and paths are
+ * left out; inline code stays. (Mirrors core.own_words.) */
+export function ownWords(msg) {
+  let text = splitCodeBlocks(stripPastes(msg || "")).filter((_, i) => i % 2 === 0).join(" ");
+  text = stripTechnical(text).replace(URL_OR_PATH, " ");
+  text = splitlines(text).filter((l) => !lstrip(l).startsWith(">")).join("\n");
+  return [...new Set(findAll(/[A-Za-z]{2,}/, text).map((m) => m[0].toLowerCase()))];
 }
 
 const ONCE_RE = /이번(?:만|에는|엔)|이 질문(?:만|에는|은)|just (?:this|once)|this time|今回(?:だけ)?|这次|這次/i;

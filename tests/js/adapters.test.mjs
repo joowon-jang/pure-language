@@ -9,7 +9,7 @@ import openclaw from "../../js/openclaw.mjs";
 import opencode from "../../js/opencode.mjs";
 import dsh from "../../js/dsh.mjs";
 import * as E from "../../js/engine.mjs";
-import { _resetPause, Turns, cleanAnswer, displayText, toolReminder } from "../../js/common.mjs";
+import { _resetPause, Turns, cleanAnswer, displayText, toolReminder, makeRewriter } from "../../js/common.mjs";
 import { loadSettings } from "../../js/settings.mjs";
 
 beforeEach(() => _resetPause());
@@ -1094,4 +1094,48 @@ test("cleanAnswer: an unchanged line gets a marked second try; a failed second t
   });
   assert.equal(kept.text.split("\n")[0], "보통 일주일 걸립니다.");
   E._clearRewriteCache();
+});
+
+test("default_language: regional codes, names and aliases become table codes; unknown ones fall back to en", () => {
+  for (const [value, code] of [["ko-KR", "ko"], ["pt_BR", "pt"], ["Korean", "ko"], ["한국어", "ko"], ["日本語", "ja"],
+    ["jp", "ja"], [" KO ", "ko"], ["xx", "en"], ["", "en"], [3, "en"]]) {
+    assert.equal(E.normalizeLanguage(value), code, String(value));
+    assert.equal(loadSettings([], { default_language: value }).default_language, code, String(value));
+  }
+  const { target, allowed } = E.resolveTurn({}, "s", "ok", loadSettings([], { default_language: "ko-KR" }).default_language);
+  assert.equal(target, "ko");
+  assert.equal(E.wrongLanguage("설정 파일을 확인했고 문제는 없습니다. 다음 단계로 진행하겠습니다.", target, allowed, 12), null);
+});
+
+test("rewriter: one failed call does not pause model rewrites; two in a row do", async () => {
+  let calls = 0;
+  let fail = true;
+  const rw = makeRewriter(async () => {
+    calls++;
+    if (fail) throw new Error("timeout");
+    return JSON.stringify({ lines: ["일주일"] });
+  }, { timeout: 15 });
+  await assert.rejects(rw(["one week"], "ko", new Set(["ko"]), ""));
+  fail = false;
+  assert.deepEqual(await rw(["one week"], "ko", new Set(["ko"]), ""), ["일주일"]);
+  assert.equal(calls, 2);
+  fail = true;
+  await assert.rejects(rw(["one week"], "ko", new Set(["ko"]), ""));
+  await assert.rejects(rw(["one week"], "ko", new Set(["ko"]), ""));
+  assert.equal(calls, 4);
+  await assert.rejects(rw(["one week"], "ko", new Set(["ko"]), ""), /paused/);
+  assert.equal(calls, 4);
+});
+
+test("user words: a pasted block is allowed in its own turn only; the user's own words stay", () => {
+  const turns = new Turns();
+  const cfg = loadSettings([], { default_language: "ko" });
+  turns.start("pw", "gufo에서 이 오류가 나와. 왜 그럴까?\n```\nconnection refused by remote server\n```", cfg);
+  const opts = (t) => ({ target: t.target, allowed: t.allowed, userWords: t.userWords, userCjk: t.userCjk });
+  let t = turns.get("pw");
+  assert.deepEqual(E.leaks("connection 오류는 서버가 꺼져 있어서 납니다.", opts(t)), []);
+  turns.start("pw", "고쳐줘.", cfg);
+  t = turns.get("pw");
+  assert.deepEqual(E.leaks("gufo 설정을 고쳤습니다.", opts(t)), []);
+  assert.ok(E.leaks("connection 설정을 고쳤습니다.", opts(t)).some((h) => h[1] === "connection"));
 });

@@ -338,6 +338,29 @@ _KO_NAMES = {k: v[1] for k, v in _LANGS.items()}
 _LANG_SCRIPT = {k: v[3] for k, v in _LANGS.items()}
 _STOP = {k: set(v[4].split()) for k, v in _LANGS.items() if v[4]}
 _ALIASES = {k: [v[0], v[1]] + v[2] for k, v in _LANGS.items()}
+# codes people write for a language that are not its ISO 639-1 code
+_CODE_ALIASES = {"jp": "ja", "kr": "ko", "cn": "zh", "iw": "he", "in": "id", "nb": "no", "nn": "no",
+                 "fil": "tl", "kor": "ko", "jpn": "ja", "zho": "zh", "chi": "zh", "eng": "en"}
+_NAME_TO_CODE = {n.casefold(): k for k, names in _ALIASES.items() for n in names}
+
+
+def normalize_language(value, default="en"):
+    """A language setting as one of the table's codes: ``ko-KR`` and ``ko_kr`` → ``ko``,
+    ``korean`` and ``한국어`` → ``ko``, ``jp`` → ``ja``. Anything else is ``default``:
+    an unknown code would make every reply look like the wrong language."""
+    if not isinstance(value, str) or not value.strip():
+        return default
+    v = value.strip().casefold()
+    if v in _LANGS:
+        return v
+    if v in _CODE_ALIASES:
+        return _CODE_ALIASES[v]
+    if v in _NAME_TO_CODE:
+        return _NAME_TO_CODE[v]
+    head = re.split(r"[-_]", v, maxsplit=1)[0]
+    if head != v:
+        return normalize_language(head, default)
+    return default
 
 # script ranges (letters only); hangul/ja/han handled by the dedicated regexes
 _SCRIPT_RANGES = {
@@ -601,6 +624,17 @@ def _strip_pastes(msg):
     lines = msg.splitlines()
     pasted = _paste_lines(lines)
     return "\n".join(l for i, l in enumerate(lines) if i not in pasted) if pasted else msg
+
+
+def own_words(msg):
+    """Latin words (lowercase) of the user's own sentences: what stays allowed in later
+    turns. Pasted blocks, code blocks, terminal and log lines, quotes, URLs and paths
+    are left out: their words are the turn's to quote, not the user's vocabulary.
+    Inline code stays (product names are often written as `gufo`)."""
+    text = " ".join(_split_code_blocks(_strip_pastes(msg or ""))[::2])
+    text = re.sub(r"https?://\S+|\S+[\\/]\S+", " ", strip_technical(text))
+    text = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith(">"))
+    return list(dict.fromkeys(w.lower() for w in re.findall(r"[A-Za-z]{2,}", text)))
 
 
 def channel_context(msg):

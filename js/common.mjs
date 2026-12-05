@@ -27,14 +27,17 @@ export class Turns {
     if (!seen) seen = new Set();
     else this.userWords.delete(key);
     this.userWords.set(key, seen);
+    // every word of this message is allowed in this turn's answer; only the user's own
+    // sentences (not pasted logs or code) carry over to later turns
+    const words = new Set([...seen, ...tok.userWords]);
     if (seen.size < 2000) {
-      for (const w of tok.userWords) {
+      for (const w of E.ownWords(cleanMsg)) {
         seen.add(w);
         if (seen.size >= 2000) break;
       }
     }
     const turn = {
-      target, allowed, skip, text: cleanMsg.slice(0, 4000), userWords: new Set(seen), userCjk: tok.userCjk,
+      target, allowed, skip, text: cleanMsg.slice(0, 4000), userWords: words, userCjk: tok.userCjk,
       tools: [], leaked: false, asked: false, unresolved: [],
     };
     this.turns.delete(key);
@@ -98,18 +101,30 @@ export function parseLines(text, n) {
 }
 
 /** Build the rewriter the engine expects from a plain "complete(system, user, maxTokens, signal)". */
-let pausedUntil = 0; // after a failed or slow rewrite, skip model calls for a while
-let badReplies = 0;
+// Model rewrites pause for 2 minutes after two failures in a row (an error, a timeout or a
+// reply that is not the expected JSON), as in hooks/run.py. One slow call does not stop them.
+const TRIP_AFTER = 2;
+const PAUSE_MS = 120_000;
+let pausedUntil = 0;
+let fails = 0;
 
 /** Tests only. */
 export function _resetPause() {
   pausedUntil = 0;
-  badReplies = 0;
+  fails = 0;
+}
+
+function failed() {
+  fails++;
+  if (fails >= TRIP_AFTER) {
+    fails = 0;
+    pausedUntil = Date.now() + PAUSE_MS;
+  }
 }
 
 export function makeRewriter(complete, cfg) {
   return async (lines, target, allowed, sample) => {
-    if (Date.now() < pausedUntil) throw new Error("model rewrites paused after a failure");
+    if (Date.now() < pausedUntil) throw new Error("model rewrites paused after failures");
     const system = E.rewriteInstructions(target, allowed, sample, lines) +
       ' Reply with JSON only: {"lines": ["..."]}, one string per input line.';
     const user = E.numberLines(lines);
@@ -119,18 +134,17 @@ export function makeRewriter(complete, cfg) {
     try {
       text = await complete(system, user, E.rewriteMaxTokens(lines) + 32, ac.signal, lines.length);
     } catch (exc) {
-      pausedUntil = Date.now() + 600_000;
+      failed();
       throw exc;
     } finally {
       clearTimeout(timer);
     }
     const got = parseLines(text, lines.length);
     if (!got) {
-      badReplies++;
-      if (badReplies >= 2) pausedUntil = Date.now() + 600_000;
+      failed();
       throw new Error("rewrite reply was not the expected JSON");
     }
-    badReplies = 0;
+    fails = 0;
     return got;
   };
 }

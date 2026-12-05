@@ -108,6 +108,11 @@ TARGET_SETS = [("ko", ["ko"]), ("ko", ["ko", "ja"]), ("ko", ["ko", "en"]), ("en"
                ("ja", ["ja"]), ("zh", ["zh"]), ("fr", ["fr"]), ("de", ["de"]), ("ru", ["ru"]), ("uk", ["uk"])]
 
 
+OWN_WORDS_MSG = ("gufo가 왜 느리지? `fastmode` 설정도 봐줘\n```\nconnection refused by remote server\n```\n"
+                 "[2026-12-06 10:00:01] ERROR timeout waiting for socket\n> quoted english text\n"
+                 "PS C:\\work> npm run build\nbuild failed with exit code 1\nhttps://example.com/docs/page 참고")
+
+
 def builtin_cases():
     cases = [{"op": "detect", "text": t} for t in TEXTS + [m for ms in MSGS for m in ms]]
     cases += [{"op": "resolve", "msgs": ms, "def": d} for ms in MSGS for d in ("ko", "en")]
@@ -122,6 +127,11 @@ def builtin_cases():
         cases.append({"op": "rewrite", "text": t + " " + t, "target": "ko", "allowed": ["ko"]})
         cases.append({"op": "retry", "text": t, "target": "ko", "allowed": ["ko"]})
     cases.append({"op": "tech", "lines": TEXTS[7].split("\n") + MSGS[4][0].splitlines()})
+    for v in ["ko", "KO", " ko-KR ", "pt_BR", "zh-Hant-TW", "Korean", "한국어", "日本語", "Español",
+              "jp", "kr", "iw", "nb", "fil", "xx", "xx-YY", "", "en-", "-ko"]:
+        cases.append({"op": "normlang", "value": v})
+    for m in TEXTS + [m for ms in MSGS for m in ms] + [OWN_WORDS_MSG]:
+        cases.append({"op": "ownwords", "text": m})
     return cases
 
 
@@ -168,6 +178,10 @@ def py_run(c):
         return [text, [[h[0], h[1]] for h in hits], calls]
     if c["op"] == "tech":
         return sorted(E.technical_lines(c["lines"]))
+    if c["op"] == "normlang":
+        return E.normalize_language(c["value"])
+    if c["op"] == "ownwords":
+        return E.own_words(c["text"])
     return None
 
 

@@ -4,6 +4,8 @@ required. Unknown keys are ignored."""
 import json
 import os
 
+from .core import normalize_language
+
 DEFAULTS = {
     "default_language": "en",   # ISO 639-1 code (en, ko, ja, zh, ...) used when a message is too short to detect and no earlier turn exists
     "rewrite": True,            # Hermes: rewrite unfixable lines with the user's model
@@ -64,10 +66,7 @@ def load(paths, inline=None):
     if cfg["local_fix"] not in ("fallback", "first"):
         cfg["local_fix"] = "fallback"
     cfg["rewrite_model"] = cfg["rewrite_model"].strip() if isinstance(cfg["rewrite_model"], str) else ""
-    if not isinstance(cfg["default_language"], str) or not cfg["default_language"].strip():
-        cfg["default_language"] = "en"
-    else:
-        cfg["default_language"] = cfg["default_language"].strip().lower()
+    cfg["default_language"] = normalize_language(cfg["default_language"])
     for k in ("rewrite", "hold_stream", "tool_reminder", "mark", "log"):
         if not isinstance(cfg[k], bool):
             cfg[k] = DEFAULTS[k]

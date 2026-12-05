@@ -1,5 +1,6 @@
 // Settings shared by the JavaScript adapters (mirrors engine/settings.py).
 import { readFileSync } from "node:fs";
+import { normalizeLanguage } from "./engine.mjs";
 
 export const DEFAULTS = {
   default_language: "en", // ISO 639-1 code (en, ko, ja, zh, ...) used when a message is too short to detect and no earlier turn exists
@@ -42,11 +43,7 @@ export function loadSettings(paths = [], inline = null) {
   cfg.timeout = Math.max(5, Math.min(25, int(cfg.timeout, DEFAULTS.timeout)));
   cfg.max_lines = Math.max(1, int(cfg.max_lines, DEFAULTS.max_lines));
   cfg.stop_min_hits = Math.max(1, int(cfg.stop_min_hits, DEFAULTS.stop_min_hits));
-  if (typeof cfg.default_language !== "string" || !cfg.default_language.trim()) {
-    cfg.default_language = "en";
-  } else {
-    cfg.default_language = cfg.default_language.trim().toLowerCase();
-  }
+  cfg.default_language = normalizeLanguage(cfg.default_language);
   if (typeof cfg.rewrite_model !== "string") cfg.rewrite_model = "";
   if (cfg.stop_action !== "rewrite" && cfg.stop_action !== "off") cfg.stop_action = "rewrite";
   if (cfg.local_fix !== "fallback" && cfg.local_fix !== "first") cfg.local_fix = "fallback";

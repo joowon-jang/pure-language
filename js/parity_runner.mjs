@@ -40,6 +40,8 @@ for (const c of cases) {
       E._clearRewriteCache();
       out.push([r.text, r.hits.map((h) => [h[0], h[1]]), calls]);
     } else if (c.op === "tech") out.push(sorted(E.technicalLines(c.lines)).map(Number).sort((a, b) => a - b));
+    else if (c.op === "normlang") out.push(E.normalizeLanguage(c.value));
+    else if (c.op === "ownwords") out.push(E.ownWords(c.text));
     else out.push(null);
   } catch (e) {
     out.push({ error: String(e && e.stack || e) });
