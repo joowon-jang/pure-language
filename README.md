@@ -229,13 +229,13 @@ Replace `<profile>` with a CLI profile such as `tui`, `dsh-tui`, or `web`. (The 
 
 | Host | Command | Notes |
 |---|---|---|
-| **Hermes Agent** | `hermes plugins update pure-language` | Catalog installs update once the catalog entry moves; direct `joowon-jang/pure-language` installs update immediately (or reinstall with `--ref <sha> --force`) |
+| **Hermes Agent** | `hermes plugins install joowon-jang/pure-language --ref <40-char commit SHA> --force` | `hermes plugins update pure-language` only follows the catalog pin, which can lag several releases; installing a commit from the repository updates at once and keeps the plugin enabled. Check with `hermes plugins list` (source `git pinned@<sha>`) |
 | **Claude Code** | `claude plugin marketplace update pure-language` then `claude plugin update pure-language@pure-language` | Restart the Claude Code session to apply |
-| **Codex** | `codex plugin marketplace upgrade pure-language` | Run `codex plugin add pure-language@pure-language` if prompted to refresh the plugin |
+| **Codex** | `codex plugin marketplace upgrade pure-language` then `codex plugin add pure-language@pure-language` | The upgrade only refreshes the marketplace copy; `plugin add` installs the new version. Restart Codex and trust the hooks again in `/hooks` when they changed |
 | **Oh My Pi** | `omp plugin install github:joowon-jang/pure-language --force` | Restart any active `omp` session to load the new build |
 | **Pi** | `pi update git:github.com/joowon-jang/pure-language` | `pi update` updates all installed extensions |
-| **OpenClaw** | `openclaw plugins update pure-language` | Or reinstall with `openclaw plugins install git:github.com/joowon-jang/pure-language --force --accept-capabilities`; restart the Gateway on Windows |
-| **OpenCode (v2)** | `opencode plugin update` | Check status beforehand with `opencode plugin check` |
+| **OpenClaw** | `openclaw plugins update pure-language` | Or reinstall with `openclaw plugins install git:github.com/joowon-jang/pure-language --force --accept-capabilities`; restart the Gateway on Windows. `plugins list` shows `provenance-invalid` for any Git install; the status is still `loaded` |
+| **OpenCode (v2)** | `opencode plugin remove github:joowon-jang/pure-language`, delete `~/.cache/opencode/npm/git-pure-language-*`, then `opencode plugin add github:joowon-jang/pure-language` | `opencode plugin update` covers npm packages only: the cached lockfile keeps the first commit installed, so `update` and a second `add` both report nothing to do. `opencode plugin list` shows the installed commit |
 | **DeepSeek Harness (`dsh`)** | `dsh plugin --profile <profile> add github:joowon-jang/pure-language` | Or `dsh plugin --profile <profile> update pure-language`; use the Desktop bundled `dsh` for `desktop` |
 
 ## Settings

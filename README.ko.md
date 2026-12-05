@@ -96,13 +96,13 @@ dsh plugin --profile <프로필> add github:joowon-jang/pure-language
 
 | 도구 | 명령 | 참고 |
 |---|---|---|
-| **헤르메스** | `hermes plugins update pure-language` | 카탈로그 설치본은 카탈로그 핀 PR이 반영된 뒤 갱신되며, 직결(`joowon-jang/pure-language`) 설치본은 바로 갱신(`--ref <커밋SHA> --force`로 특정 커밋 재설치도 가능) |
+| **헤르메스** | `hermes plugins install joowon-jang/pure-language --ref <40자리 커밋 SHA> --force` | `hermes plugins update pure-language`는 카탈로그 고정 커밋만 따라가서 몇 버전씩 늦을 수 있습니다. 저장소의 커밋을 지정해 설치하면 바로 갱신되고 활성 상태도 유지됩니다. `hermes plugins list`의 출처가 `git pinned@<커밋>`이면 됩니다 |
 | **클로드 코드** | `claude plugin marketplace update pure-language` 후 `claude plugin update pure-language@pure-language` | 적용하려면 세션 재시작 |
-| **코덱스** | `codex plugin marketplace upgrade pure-language` | 필요 시 `codex plugin add pure-language@pure-language` |
+| **코덱스** | `codex plugin marketplace upgrade pure-language` 후 `codex plugin add pure-language@pure-language` | 마켓플레이스 갱신만으로는 설치본이 바뀌지 않고 `plugin add`가 새 버전을 설치합니다. 코덱스를 다시 시작하고, 연결 지점이 바뀌었으면 `/hooks`에서 다시 허용 |
 | **오 마이 파이** | `omp plugin install github:joowon-jang/pure-language --force` | 실행 중인 `omp` 세션은 재시작 필요 |
 | **파이** | `pi update git:github.com/joowon-jang/pure-language` | `pi update`로 전체 확장 갱신 가능 |
-| **오픈클로** | `openclaw plugins update pure-language` | 또는 `openclaw plugins install git:github.com/joowon-jang/pure-language --force --accept-capabilities` 재설치, 윈도우에서는 게이트웨이 재시작 |
-| **오픈코드 (v2)** | `opencode plugin update` | `opencode plugin check`로 업데이트 확인 가능 |
+| **오픈클로** | `openclaw plugins update pure-language` | 또는 `openclaw plugins install git:github.com/joowon-jang/pure-language --force --accept-capabilities` 재설치, 윈도우에서는 게이트웨이 재시작. 깃 저장소에서 설치하면 `plugins list`에 출처 검증 실패(`provenance-invalid`)가 보이지만 상태는 `loaded`로 정상 동작 |
+| **오픈코드 (v2)** | `opencode plugin remove github:joowon-jang/pure-language` 후 `~/.cache/opencode/npm/git-pure-language-*` 폴더를 지우고 `opencode plugin add github:joowon-jang/pure-language` | `opencode plugin update`는 npm 패키지만 갱신합니다. 캐시의 잠금 파일이 처음 설치한 커밋을 고정하므로 `update`도, 다시 `add`해도 바뀌지 않습니다. 설치된 커밋은 `opencode plugin list`로 확인 |
 | **딥시크 하네스 (`dsh`)** | `dsh plugin --profile <프로필> add github:joowon-jang/pure-language` | 또는 `dsh plugin --profile <프로필> update pure-language` (`desktop`은 앱 내 또는 번들 `dsh` 사용) |
 
 ## 비용 줄이기
