@@ -174,6 +174,10 @@ install folders (python.org, uv). The Microsoft Store placeholders for `python3`
 `python` are skipped, so they no longer fail every hook with "Python was not found".
 The Python found is remembered in the plugin data folder (`python-path`), so later
 hooks skip the search; delete that file after moving Python.
+On Windows, Codex runs hook commands through PowerShell, where `sh` is usually missing, so
+its hooks use `hooks/run.cmd` instead (`commandWindows`); it searches the same way and
+remembers the result in `python-path-win`. After updating from 0.3.5 or earlier, trust the
+hooks again in `/hooks`.
 In Claude Code the rewrite runs through your own `claude` (`claude -p` with a small
 model, `haiku` unless `rewrite_model` says otherwise, no tools, no settings and no saved
 session), so it uses your login and plan. Clean lines are shown at once; a leaking line
@@ -348,7 +352,7 @@ The plugin is built to add as few tokens as possible:
   (target language, allowed languages, the words of your last message) in the
   plugin data directory, or `~/.pure-language/` when the host gives none; files
   idle for 7 days are deleted, as are the empty markers that keep a progress-note correction
-  from being sent twice; `python-path` holds the Python the hooks run, and a `display-` file
+  from being sent twice; `python-path` (`python-path-win` for Codex on Windows) holds the Python the hooks run, and a `display-` file
   per session tracks the code block an answer is in and whether a rewrite is running. Hermes, OpenClaw, Pi, Oh My Pi, OpenCode and DeepSeek Harness keep this in memory only. The optional
   log is described above.
 * No telemetry and no background processes. The only command run is Claude Code's own

@@ -1642,12 +1642,62 @@ class HookLauncher(unittest.TestCase):
         with open(os.path.join(ROOT, codex_path), encoding="utf-8") as fh:
             codex = json.load(fh)["hooks"]
         self.assertEqual(sorted(codex), sorted(set(hooks) - {"MessageDisplay"}))
+        args = {"UserPromptSubmit": "prompt", "Stop": "stop", "PostToolUse": "tool"}
         for event in codex:
-            self.assertEqual(codex[event][0]["hooks"][0]["command"], hooks[event][0]["hooks"][0]["command"])
+            h = codex[event][0]["hooks"][0]
+            self.assertEqual(h["command"], hooks[event][0]["hooks"][0]["command"])
+            # Codex runs hook commands through PowerShell on Windows: no sh, no ||, $env: only
+            self.assertEqual(h["commandWindows"], '& "$env:PLUGIN_ROOT/hooks/run.cmd" %s' % args[event])
         with open(os.path.join(ROOT, "hooks", "run.sh"), "rb") as fh:
             self.assertNotIn(b"\r", fh.read())
+        with open(os.path.join(ROOT, "hooks", "run.cmd"), "rb") as fh:
+            body = fh.read()
+        self.assertEqual(body.count(b"\n"), body.count(b"\r\n"))      # cmd labels need CRLF
         with open(os.path.join(ROOT, ".gitattributes"), encoding="utf-8") as fh:
-            self.assertIn("*.sh text eol=lf", fh.read())
+            attrs = fh.read()
+        self.assertIn("*.sh text eol=lf", attrs)
+        self.assertIn("*.cmd text eol=crlf", attrs)
+
+    def run_windows(self, event, payload, path, extra=None):
+        """The hook's commandWindows run the way Codex runs it on Windows: through PowerShell."""
+        import shutil
+        if os.name != "nt":
+            self.skipTest("Windows only")
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps:
+            self.skipTest("no PowerShell")
+        with open(os.path.join(ROOT, "hooks", "codex-hooks.json"), encoding="utf-8") as fh:
+            hooks = json.load(fh)["hooks"]
+        name = {"prompt": "UserPromptSubmit", "stop": "Stop", "tool": "PostToolUse"}[event]
+        cmd = hooks[name][0]["hooks"][0]["commandWindows"]
+        data = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, data, True)
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ("PATH", "CLAUDE_PLUGIN_DATA", "CLAUDE_PLUGIN_ROOT")}
+        env.update({"PATH": path, "PLUGIN_ROOT": ROOT, "PLUGIN_DATA": data, "CODEX_HOME": data,
+                    "PYTHONIOENCODING": "utf-8"}, **(extra or {}))
+        p = subprocess.run([ps, "-NoLogo", "-NoProfile", "-Command", cmd], input=json.dumps(payload).encode(),
+                           capture_output=True, env=env, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+        return p.stdout.decode("utf-8").strip(), data
+
+    def test_windows_launcher_finds_python(self):
+        sysdir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        path = os.pathsep.join([os.path.dirname(sys.executable), sysdir, os.path.join(sysdir, "WindowsPowerShell", "v1.0")])
+        out, data = self.run_windows("prompt", {"session_id": "w1", "turn_id": "t1", "hook_event_name": "UserPromptSubmit",
+                                                "prompt": "테스트 결과 알려줘"}, path)
+        self.assertIn("additionalContext", json.loads(out)["hookSpecificOutput"])
+        with open(os.path.join(data, "python-path-win"), encoding="utf-8") as fh:
+            self.assertTrue(fh.read().strip().split("|")[0].lower().endswith(".exe"))
+
+    def test_windows_launcher_without_python_stays_quiet(self):
+        sysdir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        empty = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, empty, True)
+        path = os.pathsep.join([sysdir, os.path.join(sysdir, "WindowsPowerShell", "v1.0")])
+        extra = {"USERPROFILE": empty, "LOCALAPPDATA": empty, "ProgramFiles": empty}
+        out, _ = self.run_windows("stop", {"session_id": "w2", "turn_id": "t1", "hook_event_name": "Stop",
+                                           "last_assistant_message": "끝났습니다."}, path, extra)
+        self.assertEqual(out, "{}")
 
     def run_sh(self, event, payload, env):
         import shutil

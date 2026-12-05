@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+Codex on Windows: every hook failed ("hook failed" on each prompt, tool call and stop), so no rule was added and nothing was checked. Codex runs a hook command through PowerShell on Windows (pwsh 7, else Windows PowerShell 5.1), where the POSIX command could not work: `sh` is not on PATH outside Git Bash, `${CLAUDE_PLUGIN_ROOT}` is read as an empty PowerShell variable, `python3` / `python` are the Microsoft Store placeholders, and `||` is a syntax error in 5.1. The Codex hooks now carry `commandWindows`, which runs `hooks/run.cmd`: the same Python search as `run.sh` (`python3`, `python`, `py -3`, then python.org and uv folders), remembered in `python-path-win`; without Python it exits quietly (`{}` for Stop). Trust the hooks again in `/hooks` after updating.
+
 ## 0.3.5
 
 Claude Code: leaking lines are now rewritten before they are shown (`MessageDisplay`, `hooks/run.py display`), answers and progress notes alike, instead of a correction turn after the answer. Claude Code cannot change an answer once shown, so the `Stop` correction repeated the sentence under a heading ("표현 정정") and the reply read twice. Clean lines pass at once; a leaking line goes to a small model through the user's own `claude` (`claude -p --model haiku`, no tools, no settings so no hooks, no saved session; `rewrite_model` picks another) and is shown fixed, with the word tables as the fallback (two failures in a row pause model calls for 2 minutes). A batch inside an open code block stays code. The transcript keeps the original, so the next turn gets the full rule. `Stop` asks for no correction once the session shows answers this way (it waits for a running rewrite); Codex and Claude Code without `MessageDisplay` keep the correction turn.

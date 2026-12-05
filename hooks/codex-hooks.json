@@ -6,6 +6,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" prompt || python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/run.py\" prompt || python \"${CLAUDE_PLUGIN_ROOT}/hooks/run.py\" prompt",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/hooks/run.cmd\" prompt",
             "timeout": 10
           }
         ]
@@ -18,6 +19,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" tool || python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/run.py\" tool || python \"${CLAUDE_PLUGIN_ROOT}/hooks/run.py\" tool",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/hooks/run.cmd\" tool",
             "timeout": 10
           }
         ]
@@ -29,6 +31,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" stop || python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/run.py\" stop || python \"${CLAUDE_PLUGIN_ROOT}/hooks/run.py\" stop",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/hooks/run.cmd\" stop",
             "timeout": 10
           }
         ]
