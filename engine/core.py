@@ -1366,8 +1366,8 @@ def wrong_language(text, target, allowed=frozenset(), min_letters=40):
     return None
 
 
-def _whole_rewrite(text, target, allowed, user_text, rewriter, lang, hits, limit=80):
-    lines = text.split("\n")
+def _whole_lines(lines, target, lang=""):
+    """Indexes of the prose lines a whole-answer rewrite sends (mirrors wholeLines in js/engine.mjs)."""
     chars = _target_chars(target)
     same_script = (_LANG_SCRIPT.get(lang) == _LANG_SCRIPT.get(target)) or (target == "ja" and lang == "zh")
     idxs = []
@@ -1383,6 +1383,14 @@ def _whole_rewrite(text, target, allowed, user_text, rewriter, lang, hits, limit
                 idxs.append(i)
         elif len(lets) >= 3:
             idxs.append(i)
+    return idxs
+
+
+def _whole_rewrite(text, target, allowed, user_text, rewriter, lang, hits, limit=80):
+    lines = text.split("\n")
+    chars = _target_chars(target)
+    same_script = (_LANG_SCRIPT.get(lang) == _LANG_SCRIPT.get(target)) or (target == "ja" and lang == "zh")
+    idxs = _whole_lines(lines, target, lang)
     if not idxs:
         return text
     first_orig = lines[idxs[0]][:-1] if lines[idxs[0]].endswith("\r") else lines[idxs[0]]

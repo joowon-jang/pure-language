@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -802,10 +803,11 @@ class CliHooks(unittest.TestCase):
         out = self.run_hook("tool", {"session_id": "x9", "turn_id": "t1", "transcript_path": tr}, env)
         self.assertIn("한국어가 아니었다", out["hookSpecificOutput"]["additionalContext"])
 
-    def _fake_claude(self, fail=False, delay=0, fail_on=""):
+    def _fake_claude(self, fail=False, delay=0, fail_on="", miscount=False):
         """A stand-in for `claude -p ... --output-format json --json-schema ...`: rewrites the
         numbered lines it reads and records its arguments and environment. ``delay``: seconds
-        before answering; ``fail_on``: fail when the input holds this text."""
+        before answering; ``fail_on``: fail when the input holds this text; ``miscount``: answer
+        a request of several lines with one line too few."""
         script = os.path.join(self.data, "fake_claude.py")
         with open(script, "w", encoding="utf-8") as fh:
             fh.write(
@@ -825,9 +827,10 @@ class CliHooks(unittest.TestCase):
                 "    for a, b in fix.items(): l = l.replace(a, b)\n"
                 "    if not re.search('[\\uac00-\\ud7a3]', l): l = '모두 한국어로 옮긴 문장입니다.'\n"
                 "    out.append(l)\n"
+                "if %r and len(out) > 1: out = out[:-1]\n"
                 "sys.stdout.buffer.write(json.dumps({'is_error': False, 'structured_output': {'lines': out}},"
                 " ensure_ascii=False).encode('utf-8'))\n"
-                % (os.path.join(self.data, "calls.jsonl"), fail, delay, fail_on, fail_on))
+                % (os.path.join(self.data, "calls.jsonl"), fail, delay, fail_on, fail_on, miscount))
         if os.name == "nt":
             exe = os.path.join(self.data, "claude.bat")
             with open(exe, "w", encoding="utf-8") as fh:
@@ -932,11 +935,78 @@ class CliHooks(unittest.TestCase):
         out = self.run_hook("stop", {"session_id": "d7", "prompt_id": "p1", "stop_hook_active": False,
                                      "last_assistant_message": self.EN_REPLY}, env)
         self.assertEqual(out["decision"], "block")
-        self.assertIn("written in English", out["reason"])
+        # only the lines shown untranslated are asked for, not the whole reply again
+        self.assertIn("Write only these lines again", out["reason"])
+        self.assertIn("- Everything passes and the review is done.", out["reason"])
+        self.assertIn("- Next I will run the frontend tests and report back.", out["reason"])
         # a later turn the display step handled is not affected by the earlier failure
         self.run_hook("prompt", {"session_id": "d7", "prompt_id": "p2", "prompt": "다시 알려줘"}, env)
         self.assertIsNone(self.run_hook("stop", {"session_id": "d7", "prompt_id": "p2", "stop_hook_active": False,
                                                  "last_assistant_message": "보통 tricky한 부분이 있습니다."}, env))
+
+    def test_display_stop_asks_only_for_the_lines_left_untranslated(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude(fail_on="frontend")}
+        self.run_hook("prompt", {"session_id": "u1", "prompt_id": "p1", "prompt": "검토 결과 알려줘"}, env)
+        lines = self.EN_REPLY.splitlines(True)
+        out = self._display("u1", lines[0], env)
+        self.assertEqual(out["hookSpecificOutput"]["displayContent"], "모두 통과했고 검토도 끝났습니다.\n")
+        self.assertIsNone(self._display("u1", lines[1], env, index=1))
+        out = self.run_hook("stop", {"session_id": "u1", "prompt_id": "p1", "stop_hook_active": False,
+                                     "last_assistant_message": self.EN_REPLY}, env)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("- Next I will run the frontend tests and report back.", out["reason"])
+        self.assertNotIn("Everything passes", out["reason"])
+        self.assertNotIn("Repeat the same reply", out["reason"])
+
+    def test_display_untranslated_progress_note_does_not_ask_for_the_answer(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude(fail_on="frontend")}
+        self.run_hook("prompt", {"session_id": "u2", "prompt_id": "p1", "prompt": "검토 결과 알려줘"}, env)
+        # a progress note early in the turn stays untranslated
+        note = "Next I will run the frontend tests and report back.\nThen I will read the logs carefully.\n"
+        self.assertIsNone(self._display("u2", note, env, message="note"))
+        # the answer itself is shown translated: nothing is asked again
+        answer = "Everything passes and the review is done.\nAll checks are green and nothing is left.\n"
+        out = self._display("u2", answer, env, message="answer")
+        self.assertIn("모두 통과했고", out["hookSpecificOutput"]["displayContent"])
+        self.assertIsNone(self.run_hook("stop", {"session_id": "u2", "prompt_id": "p1", "stop_hook_active": False,
+                                                 "last_assistant_message": answer}, env))
+
+    def test_display_miscounted_reply_is_sent_again_line_by_line(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude(miscount=True)}
+        self.run_hook("prompt", {"session_id": "u3", "prompt_id": "p1", "prompt": "검토 결과 알려줘"}, env)
+        out = self._display("u3", self.EN_REPLY, env)
+        self.assertEqual(out["hookSpecificOutput"]["displayContent"],
+                         "모두 통과했고 검토도 끝났습니다.\n모두 한국어로 옮긴 문장입니다.\n")
+        self.assertEqual(len(self._calls()), 3)      # the batch, then its two lines one by one
+        self.assertIsNone(self.run_hook("stop", {"session_id": "u3", "prompt_id": "p1", "stop_hook_active": False,
+                                                 "last_assistant_message": self.EN_REPLY}, env))
+
+    def test_stop_waits_for_every_batch_still_rewriting(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude()}
+        self.run_hook("prompt", {"session_id": "u4", "prompt_id": "p1", "prompt": "검토 결과 알려줘"}, env)
+        self._display("u4", "검토를 마쳤습니다.\n", env)
+        key = hashlib.sha1(b"u4").hexdigest()[:16]
+        stop = {"session_id": "u4", "prompt_id": "p1", "stop_hook_active": False,
+                "last_assistant_message": "보통 tricky한 부분이 있습니다."}
+        # two batches running side by side: Stop waits until the last one is done
+        marks = [os.path.join(self.data, "pending-%s-1-%d" % (key, k)) for k in (1, 2)]
+        for m in marks:
+            open(m, "w").close()
+        threading.Timer(0.5, os.remove, (marks[0],)).start()
+        threading.Timer(1.5, os.remove, (marks[1],)).start()
+        t = time.time()
+        self.run_hook("stop", stop, env)
+        self.assertGreaterEqual(time.time() - t, 1.4)
+        # a marker left by a stopped process is not waited for
+        open(marks[0], "w").close()
+        os.utime(marks[0], (time.time() - 120, time.time() - 120))
+        t = time.time()
+        self.run_hook("stop", stop, env)
+        self.assertLess(time.time() - t, 5)
 
     def test_claude_hooks_are_not_codex(self):
         # Claude Code's MessageDisplay sends turn_id too; settings must still come from ~/.claude

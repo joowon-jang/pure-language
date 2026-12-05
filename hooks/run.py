@@ -138,6 +138,13 @@ def on_session(data, codex):
 
 
 def on_prompt(data, codex):
+    session = data.get("session_id") or "default"
+    _unfixed_clear(session)
+    _pending_sweep(session)
+    return _on_prompt(data, codex)
+
+
+def _on_prompt(data, codex):
     cfg, _ = _settings(codex)
     session = data.get("session_id") or "default"
     msg = data.get("prompt") or ""
@@ -190,6 +197,17 @@ def _feedback(target, hits):
             "Under a one-line heading in %s, list each of these once as `original` → its %s "
             "replacement, one per line; that is the whole correction. Keep code, paths, proper nouns "
             "and acronyms as they are." % (name, shown, name, name))
+
+
+def _feedback_lines(target, lang, lines, most=20):
+    """Lines of the answer the display step could not translate: restating them costs far
+    less than the whole answer again, which mostly repeated what was already shown translated."""
+    name, other = E.LANG_NAMES.get(target, target), E.LANG_NAMES.get(lang, lang)
+    shown = "\n".join("- %s" % l[:300] for l in lines[:most])
+    return ("[pure-language] These lines of your last reply were shown to the user in %s, untranslated:\n"
+            "%s\nWrite only these lines again, in %s, in the same order and without a heading or "
+            "anything else. Do not repeat the rest of the reply. Keep code, commands, paths, proper "
+            "nouns and acronyms as they are." % (other, shown, name))
 
 
 _TOOL_TYPES = {"tool_result", "function_call_output", "custom_tool_call_output", "exec_command_end",
@@ -338,7 +356,7 @@ def on_stop(data, codex):
         return _emit({}) if codex else None
     target = turn["target"]
     shown = not codex and _display_done(session)
-    unfixed = shown and _display_load(session).get("unfixed_whole") == (data.get("prompt_id") or "")
+    unfixed = _unfixed_in(session, data.get("prompt_id") or "", text) if shown else []
     hits = E.leaks(text, set(turn.get("user", [])), set(turn.get("user_cjk", [])), target=target,
                    allowed=frozenset(turn.get("allowed") or [target]), user_text=turn.get("text", ""),
                    context=_turn_tool_output(data.get("transcript_path"), turn.get("text", "")))
@@ -350,9 +368,14 @@ def on_stop(data, codex):
         # step could not translate at all is asked for again.
         st["leaked"] = True
         _save(session, st)
-        hits = [h for h in hits if str(h[0]).startswith("whole")] if unfixed else []
-        if not hits:
+        if not unfixed:
             return None
+        lang = (next((h[1] for h in hits if str(h[0]).startswith("whole")), None)
+                or E.detect_language("\n".join(unfixed)) or "en")
+        if cfg["log"]:
+            E.write_log(os.path.join(base, "pure-language.log"), session,
+                        [("[%s] unfixed-lines" % target, str(len(unfixed)), unfixed[0][:60])])
+        return _emit({"decision": "block", "reason": _feedback_lines(target, lang, unfixed)})
     if cfg["log"]:
         E.write_log(os.path.join(base, "pure-language.log"), session,
                     [("[%s] %s" % (target, h[0]),) + tuple(h[1:]) for h in hits])
@@ -372,12 +395,13 @@ def on_stop(data, codex):
 _FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _REWRITE_TAIL = (" A tool, command or library name in plain text: describe it in %s and add the name once "
                  "right after it in parentheses and backticks, e.g. Rust 정적 검사(`clippy`).")
+_SHAPE = "reply not in the expected shape"
+_RETRY_LINES = 12                     # lines sent again one by one after a miscounted reply
 _TRIP_AFTER, _PAUSE = 2, 120          # model rewrites pause for 2 minutes after two failures in a row
 
 
 def _display_file(session):
-    h = hashlib.sha1((session or "default").encode("utf-8")).hexdigest()[:16]
-    return os.path.join(_data_dir(), "display-%s.json" % h)
+    return os.path.join(_data_dir(), "display-%s.json" % _session_key(session))
 
 
 def _display_load(session):
@@ -392,17 +416,109 @@ def _display_save(session, ds):
     _store(_display_file(session), ds)
 
 
+def _session_key(session):
+    return hashlib.sha1((session or "default").encode("utf-8")).hexdigest()[:16]
+
+
+def _pending_start(session):
+    """A marker file for one batch whose rewrite is running. Claude Code runs the display
+    hooks of an answer's batches side by side, so one shared "pending" field in the state
+    file was cleared by the first batch to finish and Stop stopped waiting too early."""
+    path = os.path.join(_data_dir(), "pending-%s-%d-%d" % (_session_key(session), os.getpid(), threading.get_ident()))
+    try:
+        with open(path, "w"):
+            pass
+        return path
+    except OSError:
+        return None
+
+
+def _pending_end(path):
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _pending_running(session, wait):
+    """Batches of this session still being rewritten (a marker older than ``wait`` is a
+    process that was stopped: taken as failed)."""
+    prefix, now, n = "pending-%s-" % _session_key(session), time.time(), 0
+    try:
+        names = os.listdir(_data_dir())
+    except OSError:
+        return 0
+    for name in names:
+        if name.startswith(prefix):
+            try:
+                if now - os.path.getmtime(os.path.join(_data_dir(), name)) < wait:
+                    n += 1
+            except OSError:
+                pass
+    return n
+
+
+def _pending_sweep(session, age=300):
+    """Remove markers a stopped process left behind."""
+    prefix, now = "pending-%s-" % _session_key(session), time.time()
+    try:
+        names = os.listdir(_data_dir())
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(_data_dir(), name)
+        try:
+            if name.startswith(prefix) and now - os.path.getmtime(path) > age:
+                os.remove(path)
+        except OSError:
+            pass
+
+
 def _display_done(session, wait=45.0):
-    """True when this session's host shows answers through the display step and no rewrite
-    is still running (one that started over ``wait`` seconds ago is taken as failed)."""
-    ds = _display_load(session)
-    if not ds.get("seen"):
+    """True when this session's host shows answers through the display step and no batch is
+    still being rewritten."""
+    if not _display_load(session).get("seen"):
         return False
     end = time.time() + wait
-    while ds.get("pending") and time.time() < end and time.time() - ds["pending"] < wait:
+    while _pending_running(session, wait) and time.time() < end:
         time.sleep(0.2)
-        ds = _display_load(session)
-    return not ds.get("pending") or time.time() - ds["pending"] >= wait
+    return not _pending_running(session, wait)
+
+
+def _unfixed_file(session):
+    return os.path.join(_data_dir(), "unfixed-%s.jsonl" % _session_key(session))
+
+
+def _unfixed_add(session, prompt_id, lines):
+    """Note lines the display step showed untranslated. Appended, one write per batch:
+    batches run side by side, and a shared list in the state file lost entries."""
+    if not lines:
+        return
+    try:
+        with open(_unfixed_file(session), "a", encoding="utf-8") as fh:
+            fh.write("".join(json.dumps({"prompt": prompt_id, "line": l}, ensure_ascii=False) + "\n" for l in lines))
+    except OSError:
+        pass
+
+
+def _unfixed_in(session, prompt_id, reply):
+    """The lines noted for this turn that are in ``reply``: a progress note that stayed
+    untranslated is not the answer, and asking for the answer again only repeated it."""
+    try:
+        with open(_unfixed_file(session), encoding="utf-8") as fh:
+            rows = [json.loads(l) for l in fh if l.strip()]
+    except (OSError, ValueError):
+        return []
+    lines = [r.get("line", "") for r in rows if r.get("prompt") == prompt_id]
+    return list(dict.fromkeys(l for l in lines if l and l in reply))
+
+
+def _unfixed_clear(session):
+    try:
+        os.remove(_unfixed_file(session))
+    except OSError:
+        pass
 
 
 def _fence_after(text, fence):
@@ -451,25 +567,47 @@ def _claude_rewriter(cfg, ds, session, base=None):
         if not isinstance(out, dict) or out.get("is_error"):
             return None, "error: %s" % str(out.get("result") if isinstance(out, dict) else out)[:80]
         got = E.parse_rewrite(out.get("structured_output"), len(lines))
-        return (got, None) if got is not None else (None, "reply not in the expected shape")
+        return (got, None) if got is not None else (None, _SHAPE)
+
+    def call_all(parts, target, allowed, sample):
+        if len(parts) == 1:
+            return [call(parts[0], target, allowed, sample)]
+        results = [None] * len(parts)
+
+        def run(k):
+            results[k] = call(parts[k], target, allowed, sample)
+        threads = [threading.Thread(target=run, args=(k,), daemon=True) for k in range(len(parts))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(cfg["timeout"] + 5)
+        return [r or (None, "timeout %ds" % cfg["timeout"]) for r in results]
 
     def rewrite(lines, target, allowed, sample):
         # A long batch (a whole reply in another language) in one call can outlast the
         # deadline: small chunks run side by side, and each one that answers is kept.
+        started = time.time()
         chunks = _chunks(lines)
-        if len(chunks) == 1:
-            results = [call(lines, target, allowed, sample)]
-        else:
-            results = [None] * len(chunks)
-
-            def run(k):
-                results[k] = call(chunks[k], target, allowed, sample)
-            threads = [threading.Thread(target=run, args=(k,), daemon=True) for k in range(len(chunks))]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(cfg["timeout"] + 5)
-            results = [r or (None, "timeout %ds" % cfg["timeout"]) for r in results]
+        results = call_all(chunks, target, allowed, sample)
+        # A reply with the wrong number of lines comes back in seconds: while there is time,
+        # that chunk is sent again one line per call (a single line cannot be miscounted).
+        again = [k for k, r in enumerate(results) if r[1] == _SHAPE]
+        if again and time.time() - started < cfg["timeout"] / 2.0:
+            singles = [[l] for k in again for l in chunks[k]][:_RETRY_LINES]
+            done = iter(call_all(singles, target, allowed, sample))
+            left = len(singles)
+            for k in again:
+                got, answered = [], False
+                for l in chunks[k]:
+                    g = next(done, (None, None))[0] if left > 0 else None
+                    left -= 1
+                    answered = answered or g is not None
+                    got.extend(g if g is not None else [l])
+                if answered:
+                    results[k] = (got, None)
+            if log_path:
+                E.write_log(log_path, session, [("[%s] rewrite-retried" % target, "%d lines" % len(singles),
+                                                 "%d/%d chunks answered" % (sum(results[k][1] is None for k in again), len(again)))])
         why = [r[1] for r in results if r[0] is None]
         if why and log_path:
             E.write_log(log_path, session, [("[%s] rewrite-failed" % target, "%d/%d" % (len(why), len(results)), w)
@@ -530,23 +668,24 @@ def on_display(data, codex):
     context = _turn_tool_output(data.get("transcript_path"), turn.get("text", ""))
     if not E.leaks(text, user, user_cjk, context=context, **kw):
         return _display_save(session, ds)
-    ds["pending"] = time.time()
     _display_save(session, ds)
+    marker = _pending_start(session)
     try:
         fixed, hits = E.clean(text, user, user_cjk, rewriter=_claude_rewriter(cfg, ds, session, base),
                               max_lines=cfg["max_lines"], context=context, local_first=cfg["local_fix"] == "first",
                               mark=cfg["mark"], retry_within=float(cfg["timeout"]), **kw)
     finally:
-        ds["pending"] = None
         _display_save(session, ds)
+        _pending_end(marker)
     _display_emit(cfg, base, session, target, head, delta, fixed, hits)
 
 
 def _display_whole(data, cfg, base, session, ds, text, head, delta, lang, kw):
     """A message written in another language altogether: every prose line of the batch is
-    rewritten. What stays untranslated is noted for Stop, the one case worth asking again."""
-    ds["pending"] = time.time()
+    rewritten. The lines shown as written are noted for Stop, which asks for those lines only
+    and only when they are in the final answer."""
     _display_save(session, ds)
+    marker = _pending_start(session)
     hits = []
     fixed = text
     try:
@@ -554,10 +693,13 @@ def _display_whole(data, cfg, base, session, ds, text, head, delta, lang, kw):
                                  _claude_rewriter(cfg, ds, session, base), lang, hits,
                                  limit=max(60, int(cfg["max_lines"])))
     finally:
-        ds["pending"] = None
-        if any(h[0].startswith("whole") for h in hits) and not any(h[0] == "rewritten" for h in hits):
-            ds["unfixed_whole"] = data.get("prompt_id") or ""
+        before, after = text.split("\n"), fixed.split("\n")
+        left = [before[i].strip() for i in E._whole_lines(before, kw["target"], lang)
+                if i < len(after) and after[i] == before[i] and before[i].strip()
+                and not (head and i == 0)]
+        _unfixed_add(session, data.get("prompt_id") or "", left)
         _display_save(session, ds)
+        _pending_end(marker)
     _display_emit(cfg, base, session, kw["target"], head, delta, fixed, hits)
 
 
