@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.9
 
 Claude Code: the rule is also said once when a session starts, resumes, is cleared or compacted (`SessionStart`, `hooks/run.py session`), naming the moments replies drifted into another language: right after reading tool output, logs, documents or code in another language, after writing code, comments or commit messages in another language, after a subagent reports in another language, and when earlier messages in the conversation were in another language. The per-turn rule only corrected a drifted note afterwards. The note is in the language this session last used, else a `default_language` the user set; with neither it names no language and points at the per-turn rule. Codex keeps its hooks as they were.
 Docs: Claude Code users are advised to turn on Claude Code's own `language` setting (`"language": "korean"` in `~/.claude/settings.json`), which Claude Code passes to the model as an instruction to always answer in that language.
