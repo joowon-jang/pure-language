@@ -819,7 +819,7 @@ class CliHooks(unittest.TestCase):
                 "for _ in range(500):\n"
                 "    try:\n"
                 "        lock = os.open(log + '.lock', os.O_CREAT | os.O_EXCL | os.O_WRONLY); break\n"
-                "    except FileExistsError:\n"
+                "    except OSError:\n"      # Windows: PermissionError while the lock is being removed
                 "        time.sleep(0.01)\n"
                 "else:\n"
                 "    lock = None\n"
