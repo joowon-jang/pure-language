@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.4
 
 Claude Code / Codex: a progress note (the text before a tool call) written in another language now gets a one-line correction next to the tool result (`PostToolUse`, `hooks/run.py tool`). Notes drifted into English after the model read English tool output (`No Python here, so I'll make the edits with the Edit tool instead.` in a Korean turn), and with only `UserPromptSubmit` and `Stop` nothing reached the model until the turn ended. The note is read from the transcript (this turn only), nothing is added while notes stay in the answer language, and parallel tool calls report a note once. `tool_reminder: false` turns it off.
 Core engines (`engine/core.py`, `js/engine.mjs`): Claude Code's `<task-notification>` (a background command finished, delivered as a turn of its own and often absorbed mid-turn) is a host notice: its task ids and English summary chose Czech, then English, in the middle of a Korean session, and the plugin itself told the model to switch. The hook also keeps the user's turn for the `Stop` check instead of replacing it with the notice.
