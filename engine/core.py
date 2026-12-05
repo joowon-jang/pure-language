@@ -1695,6 +1695,46 @@ _NOTE_FEEDBACK_EARLIER = {
 }
 
 
+# Said once when a session starts (Claude Code SessionStart): the moments a reply drifts into
+# another language, named before they happen instead of corrected after.
+_SESSION_NOTE = {
+    "ko": "[출력 규칙] 이 세션의 답변 언어는 한국어다. 진행 설명과 답변을 모두 한국어로 쓴다. 특히 다음 순간에도 "
+          "바꾸지 않는다: 다른 언어로 된 도구 출력·로그·문서·코드를 읽은 직후, 다른 언어로 코드·주석·커밋 메시지를 "
+          "쓴 직후, 하위 에이전트가 다른 언어로 결과를 돌려준 직후, 이 대화의 앞선 메시지가 다른 언어였을 때. "
+          "저장소에 남기는 결과물은 그 저장소의 관례를 따르되, 사용자에게 하는 말은 그 직후에도 한국어로 쓴다.",
+    "ja": "[出力ルール] このセッションの回答言語は日本語。途中経過も回答もすべて日本語で書く。特に次の場面でも変えない: "
+          "他の言語のツール出力・ログ・文書・コードを読んだ直後、他の言語でコード・コメント・コミットメッセージを書いた直後、"
+          "サブエージェントが他の言語で結果を返した直後、この会話の以前のメッセージが他の言語だったとき。"
+          "リポジトリに残す成果物はそのリポジトリの慣例に従うが、ユーザーへの言葉はその直後も日本語で書く。",
+    "zh": "[输出规则] 本会话的回答语言是中文。过程说明和回答全部用中文写。以下时刻也不要改变：读完其他语言的工具输出、日志、"
+          "文档或代码之后，用其他语言写完代码、注释或提交信息之后，子代理用其他语言返回结果之后，本对话之前的消息是其他语言时。"
+          "留在仓库里的成果遵循该仓库的惯例，但对用户说的话在那之后也用中文写。",
+}
+_SESSION_NOTE_GENERIC = (
+    "[Output rule] The answer language of this session is {name}. Write every progress note and the answer in "
+    "{name}. Keep to it in particular right after reading tool output, logs, documents or code in another "
+    "language, right after writing code, comments or commit messages in another language, right after a "
+    "subagent reports in another language, and when earlier messages in this conversation were in another "
+    "language. Files left in a repository follow that repository's conventions; what you say to the user "
+    "right after is still in {name}.")
+_SESSION_NOTE_UNKNOWN = (
+    "[Output rule] Each user message in this session is followed by an [Output rule] line naming the answer "
+    "language. Keep to it in every progress note between tool calls as well as in the answer, in particular "
+    "right after reading tool output, logs, documents or code in another language, right after writing code, "
+    "comments or commit messages in another language, right after a subagent reports in another language, and "
+    "when earlier messages in this conversation were in another language.")
+
+
+def session_note(target=None):
+    """The rule said once when a session starts. ``target``: the session's language when it
+    is known (a resumed session, or a default_language set by the user); None when it is not."""
+    if not target:
+        return _SESSION_NOTE_UNKNOWN
+    if target in _SESSION_NOTE:
+        return _SESSION_NOTE[target]
+    return _SESSION_NOTE_GENERIC.format(name=LANG_NAMES.get(target, target))
+
+
 def note_feedback(target, earlier=False):
     """The correction added after a progress note written in the wrong language
     (``earlier``: the notes of earlier turns, said once at the start of a turn)."""

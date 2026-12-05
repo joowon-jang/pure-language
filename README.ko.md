@@ -36,7 +36,7 @@
 | 오픈클로 | `before_prompt_build` | 초안을 돌려보내 모델이 답변을 다시 쓰게 함(`before_agent_finalize`), 나가는 답변도 교정 |
 | 딥시크 하네스 | `systemPrompt.section` | 본문 블록(`text`)이 완성될 때마다 스트림 안에서 미리 고쳐 **바꿔치기**(`llm/stream`), 답변 전체가 다른 언어로 남았을 때만 다시 쓰게 함(`agent/turn-stopping`) |
 | 오픈코드 (v2) | `session.hook("context")` | 응답 완료 직전(`experimental.idle`)에 검사해, 문장을 되풀이하지 않고 `원어` → 번역 목록만 덧붙이게 함(`session.synthetic`) |
-| 클로드 코드 | `UserPromptSubmit` | 섞인 줄을 **화면에 표시하기 전에 고쳐서** 보여 줌(`MessageDisplay`). 답변과 진행 설명 모두 해당하며, 대화 기록에는 원문이 남음. 진행 설명이 다른 언어로 나가면 도구 결과 옆에 교정 문구도 붙임(`PostToolUse`) |
+| 클로드 코드 | `UserPromptSubmit` | 섞인 줄을 **화면에 표시하기 전에 고쳐서** 보여 줌(`MessageDisplay`). 답변과 진행 설명 모두 해당하며, 대화 기록에는 원문이 남음. 진행 설명이 다른 언어로 나가면 도구 결과 옆에 교정 문구도 붙임(`PostToolUse`). 세션을 시작하거나 이어 갈 때 답변이 다른 언어로 바뀌기 쉬운 순간(다른 언어 도구 출력을 읽은 직후, 다른 언어로 코드·커밋 메시지를 쓴 직후 등)을 미리 짚어 줌(`SessionStart`) |
 | 코덱스 | `UserPromptSubmit` | 문장을 되풀이하지 않고 `원어` → 번역 목록만 덧붙이게 함(`Stop`). 진행 설명이 다른 언어로 나가면 도구 결과 옆에 교정 문구를 붙임(`PostToolUse`) |
 
 섞인 줄은 기본적으로 **모델이 다시 씁니다**. 단어표와 한자 독음으로 고치면 문장이 어색해질 수 있어서, 모델 호출이 실패했을 때만 씁니다. 비용을 줄이려면 `"local_fix": "first"`로 규칙 교정을 먼저 쓰게 할 수 있습니다.
@@ -90,6 +90,12 @@ opencode plugin add github:joowon-jang/pure-language
 
 # 딥시크 하네스 (dsh) — CLI 프로필: tui, dsh-tui, web 등 (desktop은 Desktop 앱이나 번들 dsh 사용)
 dsh plugin --profile <프로필> add github:joowon-jang/pure-language
+```
+
+클로드 코드에서는 클로드 코드 자체의 응답 언어 설정도 함께 켜는 것을 권합니다. `~/.claude/settings.json`에 아래처럼 적으면 클로드 코드가 "항상 이 언어로 답하라"는 지시를 모델에 직접 전달합니다. 플러그인의 규칙은 매 턴 덧붙는 문구라서, 이 설정과 함께 쓰면 진행 설명이 다른 언어로 바뀌는 일이 줄어듭니다. 값은 언어 코드가 아니라 언어 이름입니다.
+
+```json
+{ "language": "korean" }
 ```
 
 ## 업데이트

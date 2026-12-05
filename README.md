@@ -109,7 +109,7 @@ Code and Codex ask the model to repeat the reply in the right language.
 | OpenClaw | `before_prompt_build` | the draft is rejected and the model writes the whole reply again (`before_agent_finalize` → revise); outgoing replies are cleaned too (`reply_payload_sending`, `message_sending`) |
 | DeepSeek Harness | `systemPrompt.section` | `text` blocks are cleaned or **rewritten in-stream** before display and storage (`llm/stream`, when `stream_buffer` is on); a reply left in another language altogether steers one correction (`agent/turn-stopping`) |
 | OpenCode (v2) | `session.hook("context")` | the finished reply is checked on `experimental.idle` and the model adds a short list of replacements, `original` → translation, without repeating its sentences (`session.synthetic`) |
-| Claude Code | `UserPromptSubmit` | leaking lines are **rewritten before they are shown** (`MessageDisplay`), answers and progress notes alike; the transcript keeps the original, and a progress note in another language also gets a correction next to the tool result (`PostToolUse`) |
+| Claude Code | `UserPromptSubmit` | leaking lines are **rewritten before they are shown** (`MessageDisplay`), answers and progress notes alike; the transcript keeps the original, and a progress note in another language also gets a correction next to the tool result (`PostToolUse`); when a session starts or resumes, the moments a reply tends to drift (right after reading tool output in another language, after writing code or commit messages in another language) are named up front (`SessionStart`) |
 | Codex | `UserPromptSubmit` | the model adds a short list of replacements, `original` → translation, without repeating its sentences (`Stop`); a progress note in another language gets a correction next to the tool result (`PostToolUse`) |
 
 By default every leaking line is **rewritten by a model**. Word tables and Hanja
@@ -157,6 +157,12 @@ hermes plugins enable pure-language
 ```bash
 claude plugin marketplace add joowon-jang/pure-language
 claude plugin install pure-language@pure-language
+```
+
+Also turn on Claude Code's own response language setting. With it in `~/.claude/settings.json`, Claude Code passes "always respond in this language" to the model directly; the plugin's rule is a line added to each turn, and the two together keep progress notes from drifting into another language. The value is a language name, not a code.
+
+```json
+{ "language": "korean" }
 ```
 
 ### Codex

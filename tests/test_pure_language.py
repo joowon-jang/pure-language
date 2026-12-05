@@ -956,6 +956,31 @@ class CliHooks(unittest.TestCase):
         out = self.run_hook("prompt", {"session_id": "c2", "prompt": "연봉 협상 팁 알려줘"}, env)
         self.assertIn("English", out["hookSpecificOutput"]["additionalContext"])
 
+    def test_session_start_names_the_drift_moments(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home}
+        # a new session: default_language "ko" set by the user
+        out = self.run_hook("session", {"session_id": "ss1", "source": "startup", "hook_event_name": "SessionStart"}, env)
+        ctx = out["hookSpecificOutput"]
+        self.assertEqual(ctx["hookEventName"], "SessionStart")
+        self.assertIn("이 세션의 답변 언어는 한국어다", ctx["additionalContext"])
+        self.assertIn("도구 출력", ctx["additionalContext"])
+        self.assertIn("커밋 메시지", ctx["additionalContext"])
+        # a resumed session keeps the language it last used
+        self.run_hook("prompt", {"session_id": "ss2", "prompt": "このエラーの原因を詳しく教えてください。"}, env)
+        out = self.run_hook("session", {"session_id": "ss2", "source": "resume"}, env)
+        self.assertIn("日本語", out["hookSpecificOutput"]["additionalContext"])
+        # no default set and nothing known yet: no language is named
+        with open(os.path.join(self.home, "pure-language.json"), "w", encoding="utf-8") as fh:
+            json.dump({}, fh)
+        out = self.run_hook("session", {"session_id": "ss3", "source": "startup"}, env)
+        self.assertEqual(out["hookSpecificOutput"]["additionalContext"], E.session_note(None))
+        self.assertNotIn("English", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_session_note_texts(self):
+        self.assertIn("한국어", E.session_note("ko"))
+        self.assertIn("in French", E.session_note("fr"))
+        self.assertIn("[Output rule] line", E.session_note(None))
+
     def _english_batch(self, n=12):
         return "".join("Line %d of this reply is written in English for the test.\n" % i for i in range(1, n + 1))
 
@@ -1707,7 +1732,7 @@ class HookLauncher(unittest.TestCase):
     def test_hooks_use_launcher_with_fallback(self):
         with open(os.path.join(ROOT, "hooks", "hooks.json"), encoding="utf-8") as fh:
             hooks = json.load(fh)["hooks"]
-        for event, arg in (("UserPromptSubmit", "prompt"), ("Stop", "stop"), ("PostToolUse", "tool")):
+        for event, arg in (("UserPromptSubmit", "prompt"), ("Stop", "stop"), ("PostToolUse", "tool"), ("SessionStart", "session")):
             cmd = hooks[event][0]["hooks"][0]["command"]
             self.assertTrue(cmd.startswith('sh "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh" %s || python3 ' % arg), cmd)
         self.assertIn("display", hooks["MessageDisplay"][0]["hooks"][0]["command"])
@@ -1716,7 +1741,7 @@ class HookLauncher(unittest.TestCase):
             codex_path = json.load(fh)["hooks"]
         with open(os.path.join(ROOT, codex_path), encoding="utf-8") as fh:
             codex = json.load(fh)["hooks"]
-        self.assertEqual(sorted(codex), sorted(set(hooks) - {"MessageDisplay"}))
+        self.assertEqual(sorted(codex), sorted(set(hooks) - {"MessageDisplay", "SessionStart"}))
         args = {"UserPromptSubmit": "prompt", "Stop": "stop", "PostToolUse": "tool"}
         for event in codex:
             h = codex[event][0]["hooks"][0]

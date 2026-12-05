@@ -122,6 +122,21 @@ def _emit(obj):
     sys.stdout.flush()
 
 
+def on_session(data, codex):
+    """SessionStart (Claude Code): the rule once at the start of a session, and again after
+    a resume, /clear or compaction. Replies drifted into another language right after the
+    model read tool output, wrote code or commit messages, or saw its own earlier messages in
+    that language; the per-turn rule only corrected it afterwards. The language is the one
+    this session last used, else a default_language the user set; when neither is known the
+    note names no language and points at the per-turn rule."""
+    cfg, _ = _settings(codex)
+    session = data.get("session_id") or "default"
+    last = (_load(session).get("last") or {}).get(session)
+    default = cfg["default_language"] if cfg["default_language"] != "en" else None
+    _emit({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                  "additionalContext": E.session_note(last or default)}})
+
+
 def on_prompt(data, codex):
     cfg, _ = _settings(codex)
     session = data.get("session_id") or "default"
@@ -580,6 +595,8 @@ def main():
             on_tool(data, codex)
         elif event == "display":
             on_display(data, codex)
+        elif event == "session":
+            on_session(data, codex)
     except Exception as exc:  # never break the host
         sys.stderr.write("pure-language: %s\n" % exc)
         if event == "stop" and codex:
