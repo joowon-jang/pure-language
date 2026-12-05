@@ -31,12 +31,13 @@
 | 도구 | 답변 전 지시문 | 섞인 답변 처리 |
 |---|---|---|
 | 헤르메스 | `pre_llm_call` | 다시 쓴 답변으로 **바꿔치기** |
-| 오 마이 파이 | 숨은 메시지(`before_agent_start`) | 완성된 답변을 **바꿔치기**(`assistant_message`), 글이 흘러나오는 동안에는 섞인 단어를 화면에서 가림 |
-| 파이 | 숨은 메시지(`before_agent_start`) | 완성된 답변을 **바꿔치기**(`message_end`), 끝나면 화면도 교정본으로 다시 그림 |
+| 오 마이 파이 | 숨은 메시지(`before_agent_start`) | 완성된 답변을 **바꿔치기**(`assistant_message`), 글이 흘러나오는 동안에는 섞인 단어를 화면에서 가림. 답변 전체가 다른 언어로 남았을 때만 다시 쓰게 함(`session_stop`) |
+| 파이 | 숨은 메시지(`before_agent_start`) | 완성된 답변을 **바꿔치기**(`message_end`), 끝나면 화면도 교정본으로 다시 그림. 답변 전체가 다른 언어로 남았을 때만 다시 쓰게 함(`agent_before_settle`) |
 | 오픈클로 | `before_prompt_build` | 초안을 돌려보내 모델이 답변을 다시 쓰게 함(`before_agent_finalize`), 나가는 답변도 교정 |
-| 딥시크 하네스 | `systemPrompt.section` | 본문 블록(`text`)이 완성될 때마다 스트림 안에서 미리 고쳐 **바꿔치기**(`llm/stream`), 못 고치면 다시 쓰게 함(`agent/turn-stopping`) |
-| 오픈코드 (v2) | `session.hook("context")` | 응답 완료 직전(`experimental.idle`)에 검사해 섞인 문장만 다시 쓰게 함(`session.synthetic`) |
-| 클로드 코드, 코덱스 | `UserPromptSubmit` | 섞인 문장만 다시 쓰게 함(`Stop`). 진행 설명이 다른 언어로 나가면 도구 결과 옆에 교정 문구를 붙임(`PostToolUse`) |
+| 딥시크 하네스 | `systemPrompt.section` | 본문 블록(`text`)이 완성될 때마다 스트림 안에서 미리 고쳐 **바꿔치기**(`llm/stream`), 답변 전체가 다른 언어로 남았을 때만 다시 쓰게 함(`agent/turn-stopping`) |
+| 오픈코드 (v2) | `session.hook("context")` | 응답 완료 직전(`experimental.idle`)에 검사해, 문장을 되풀이하지 않고 `원어` → 번역 목록만 덧붙이게 함(`session.synthetic`) |
+| 클로드 코드 | `UserPromptSubmit` | 섞인 줄을 **화면에 표시하기 전에 고쳐서** 보여 줌(`MessageDisplay`). 답변과 진행 설명 모두 해당하며, 대화 기록에는 원문이 남음. 진행 설명이 다른 언어로 나가면 도구 결과 옆에 교정 문구도 붙임(`PostToolUse`) |
+| 코덱스 | `UserPromptSubmit` | 문장을 되풀이하지 않고 `원어` → 번역 목록만 덧붙이게 함(`Stop`). 진행 설명이 다른 언어로 나가면 도구 결과 옆에 교정 문구를 붙임(`PostToolUse`) |
 
 섞인 줄은 기본적으로 **모델이 다시 씁니다**. 단어표와 한자 독음으로 고치면 문장이 어색해질 수 있어서, 모델 호출이 실패했을 때만 씁니다. 비용을 줄이려면 `"local_fix": "first"`로 규칙 교정을 먼저 쓰게 할 수 있습니다.
 
@@ -46,8 +47,8 @@
 - **오 마이 파이**: 흘러나오는 글을 가리려면 `omp config set extensionRenderers.assistantText true`를 켜야 합니다.
 - **헤르메스 진행 설명**(도구 호출 사이의 짧은 글): 쓰이는 대로 화면에 나가므로, 다른 언어로 나간 진행 설명은 사후에만 바로잡힙니다(다음 도구 결과로 모델에게 알리고, 이후 요청에서는 고친 문장을 보여 줌). `transform_interim_message` 연결 지점이 있는 헤르메스에서 `"hold_stream": true`로 두면, 진행 설명을 화면에 내보내기 전에 고치고 끝내 고치지 못한 것은 내보내지 않습니다. 대신 답변이 흘러나오지 않고 다 쓴 뒤 한 번에 나옵니다.
 - **오픈클로를 클로드 코드 로그인으로 쓸 때**(`claude-cli` 실행 방식): 답변 확정 직전과 기록 저장 단계에 연결 지점이 없어서, 지시문과 나가는 답변만 처리합니다. 저장된 기록에는 원래 답변이 남습니다. 키로 연결한 모델은 전 과정을 처리합니다.
-- **오픈코드 (v2)**: v2에서 기존 `experimental.text.complete` 연결 지점이 사라져 스트리밍된 답변을 제자리에서 고칠 수 없습니다. 대신 응답 완료 직전(`experimental.idle`)에 섞임을 확인해 같은 턴 안에서 다시 쓰게 합니다.
-- **딥시크 하네스 (`dsh`)**: 기본값(`"stream_buffer": true`)에서는 생각(`reasoning`)과 도구 호출은 실시간으로 보여 주고, 본문(`text`) 블록만 완성 시점에 정제해 화면과 기록에 깨끗한 글만 남깁니다. 실시간 글자 출력이 필요하면 `"stream_buffer": false`로 꺼 두면 스트리밍 중 버퍼링 없이 사후 재진술(`agent/turn-stopping`)로 동작합니다.
+- **오픈코드 (v2)**: v2에서 기존 `experimental.text.complete` 연결 지점이 사라져 스트리밍된 답변을 제자리에서 고칠 수 없습니다. 메시지를 고치는 수단이 없고, 모델 호출 연결 지점(`aisdk`)도 AI SDK 제공자에만 적용됩니다. 대신 응답 완료 직전(`experimental.idle`)에 섞임을 확인해 같은 턴 안에서 바꿀 표현 목록만 덧붙이게 합니다.
+- **딥시크 하네스 (`dsh`)**: 기본값(`"stream_buffer": true`)에서는 생각(`reasoning`)과 도구 호출은 실시간으로 보여 주고, 본문(`text`) 블록만 완성 시점에 정제해 화면과 기록에 깨끗한 글만 남깁니다. 실시간 글자 출력이 필요하면 `"stream_buffer": false`로 꺼 두면 스트리밍 중 버퍼링 없이 사후 정정 목록(`agent/turn-stopping`)으로 동작합니다.
 - **윈도우의 오픈클로**: 실행 중인 게이트웨이에서 플러그인을 다시 읽으면 권한 오류(`EPERM`)가 날 수 있습니다. 게이트웨이를 다시 시작하면 됩니다.
 
 ## 설치
@@ -67,6 +68,9 @@ codex plugin add pure-language@pure-language
 # 클로드 코드와 코덱스는 파이썬 3.8 이상이 필요합니다. python3, python, py -3 순서로 찾고,
 # 윈도의 마이크로소프트 스토어 안내용 python3/python은 건너뜁니다.
 # 찾은 파이썬 경로는 플러그인 데이터 폴더의 python-path에 기억합니다. 파이썬을 옮겼다면 이 파일을 지우세요.
+# 클로드 코드에서는 섞인 줄을 사용자의 claude 명령(claude -p, 기본 haiku 모델, 도구·설정·세션 저장 없음)으로
+# 다시 써서 표시합니다. 깨끗한 줄은 바로 나오고, 섞인 줄은 몇 초 기다린 뒤 고쳐진 채로 나옵니다.
+# 화면에서 이미 고쳤으므로 정정 턴을 따로 만들지 않습니다.
 
 # 오 마이 파이
 omp plugin install github:joowon-jang/pure-language

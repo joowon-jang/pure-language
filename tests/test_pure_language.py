@@ -674,6 +674,8 @@ class CliHooks(unittest.TestCase):
         ctx = out["reason"]
         self.assertIn("Korean", ctx)
         self.assertIn("one week", ctx)
+        # the reply cannot be changed: only the replacements, never its sentences again
+        self.assertIn("Do not write the reply or any of its sentences again", ctx)
         self.assertIsNone(self.run_hook("stop", {"session_id": "c1", "stop_hook_active": True,
                                                  "last_assistant_message": "one week"}, env))
 
@@ -798,6 +800,149 @@ class CliHooks(unittest.TestCase):
                 {"type": "output_text", "text": "Now the preflight command takes the target session."}]}}) + "\n")
         out = self.run_hook("tool", {"session_id": "x9", "turn_id": "t1", "transcript_path": tr}, env)
         self.assertIn("한국어가 아니었다", out["hookSpecificOutput"]["additionalContext"])
+
+    def _fake_claude(self, fail=False):
+        """A stand-in for `claude -p ... --output-format json --json-schema ...`: rewrites the
+        numbered lines it reads and records its arguments and environment."""
+        script = os.path.join(self.data, "fake_claude.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import json, os, re, sys\n"
+                "args = sys.argv[1:]\n"
+                "with open(%r, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps({'args': args, 'nested': os.environ.get('PURE_LANGUAGE_NESTED')}) + '\\n')\n"
+                "if %r: sys.exit(1)\n"
+                "lines = [re.sub(r'^\\d+\\t', '', l) for l in sys.stdin.buffer.read().decode('utf-8').splitlines()]\n"
+                "fix = {'clippy': 'Rust 정적 검사(`clippy`)', 'one week': '일주일', 'tricky한': '까다로운',"
+                " 'Everything passes and the review is done.': '모두 통과했고 검토도 끝났습니다.'}\n"
+                "out = []\n"
+                "for l in lines:\n"
+                "    for a, b in fix.items(): l = l.replace(a, b)\n"
+                "    if not re.search('[\\uac00-\\ud7a3]', l): l = '모두 한국어로 옮긴 문장입니다.'\n"
+                "    out.append(l)\n"
+                "sys.stdout.buffer.write(json.dumps({'is_error': False, 'structured_output': {'lines': out}},"
+                " ensure_ascii=False).encode('utf-8'))\n" % (os.path.join(self.data, "calls.jsonl"), fail))
+        if os.name == "nt":
+            exe = os.path.join(self.data, "claude.bat")
+            with open(exe, "w", encoding="utf-8") as fh:
+                fh.write('@"%s" "%s" %%*\n' % (sys.executable, script))
+        else:
+            exe = os.path.join(self.data, "claude")
+            with open(exe, "w", encoding="utf-8") as fh:
+                fh.write('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, script))
+            os.chmod(exe, 0o755)
+        return exe
+
+    def _calls(self):
+        try:
+            with open(os.path.join(self.data, "calls.jsonl"), encoding="utf-8") as fh:
+                return [json.loads(l) for l in fh]
+        except OSError:
+            return []
+
+    def _display(self, session, delta, env, message="m1", index=0):
+        return self.run_hook("display", {"session_id": session, "hook_event_name": "MessageDisplay",
+                                         "prompt_id": "p1", "turn_id": "t1", "message_id": message,
+                                         "index": index, "final": True, "delta": delta}, env)
+
+    def test_claude_display_rewrites_in_place(self):
+        # the leaked line is shown fixed: no second copy from a correction turn
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude()}
+        self.run_hook("prompt", {"session_id": "d1", "prompt_id": "p1", "prompt": "1, 2번 커밋하고 검사 돌려줘"}, env)
+        self.assertIsNone(self._display("d1", "1·2번은 be5d659로 커밋했습니다.\n", env))
+        self.assertEqual(self._calls(), [])     # clean lines never reach the model
+        line = "이번에 바꾼 범위의 테스트, 타입 검사, 린트, clippy가 모두 통과했습니다.\n"
+        out = self._display("d1", line, env, index=1)
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "MessageDisplay")
+        self.assertEqual(out["hookSpecificOutput"]["displayContent"],
+                         "이번에 바꾼 범위의 테스트, 타입 검사, 린트, Rust 정적 검사(`clippy`)가 모두 통과했습니다.\n")
+        call = self._calls()[0]
+        self.assertEqual(call["nested"], "1")
+        args = call["args"]
+        self.assertEqual(args[args.index("--model") + 1], "haiku")
+        self.assertEqual(args[args.index("--setting-sources") + 1], "")
+        self.assertEqual(args[args.index("--tools") + 1], "")
+        # Stop asks for no correction turn; the next turn gets the full rule
+        out = self.run_hook("stop", {"session_id": "d1", "prompt_id": "p1", "stop_hook_active": False,
+                                     "last_assistant_message": "1·2번은 커밋했습니다.\n" + line}, env)
+        self.assertIsNone(out)
+        out = self.run_hook("prompt", {"session_id": "d1", "prompt_id": "p2", "prompt": "3번도 진행해줘"}, env)
+        self.assertIn("한국어", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_claude_display_code_block_across_batches(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude()}
+        self.run_hook("prompt", {"session_id": "d2", "prompt_id": "p1", "prompt": "빌드 명령 알려줘"}, env)
+        self.assertIsNone(self._display("d2", "다음 명령을 실행합니다.\n```sh\n", env))
+        self.assertIsNone(self._display("d2", "cargo clippy --all-targets -- -D warnings\nnpm run lint\n", env, index=1))
+        self.assertIsNone(self._display("d2", "```\n", env, index=2))
+        out = self._display("d2", "보통 one week 걸립니다.\n", env, index=3)
+        self.assertEqual(out["hookSpecificOutput"]["displayContent"], "보통 일주일 걸립니다.\n")
+        # a new message starts outside any code block
+        self.assertIsNone(self._display("d2", "```py\n", env, message="m2"))
+        out = self._display("d2", "보통 one week 걸립니다.\n", env, message="m3")
+        self.assertEqual(out["hookSpecificOutput"]["displayContent"], "보통 일주일 걸립니다.\n")
+
+    def test_claude_display_model_failure_falls_back(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude(fail=True)}
+        self.run_hook("prompt", {"session_id": "d3", "prompt_id": "p1", "prompt": "연봉 협상 알려줘"}, env)
+        out = self._display("d3", "보통 中小企業 기준이며 salary 협의가 있습니다.\n", env)
+        # word tables still fix what they can
+        self.assertEqual(out["hookSpecificOutput"]["displayContent"], "보통 중소기업 기준이며 연봉 협의가 있습니다.\n")
+        # after two failures in a row the model is not asked for a while
+        self._display("d3", "보통 tricky한 부분이 있습니다.\n", env, index=1)
+        n = len(self._calls())
+        self._display("d3", "보통 one week 걸립니다.\n", env, index=2)
+        self.assertEqual(len(self._calls()), n)
+        # nothing is left pending: Stop does not wait and asks for no correction
+        t = time.time()
+        self.assertIsNone(self.run_hook("stop", {"session_id": "d3", "prompt_id": "p1", "stop_hook_active": False,
+                                                 "last_assistant_message": "보통 tricky한 부분이 있습니다."}, env))
+        self.assertLess(time.time() - t, 10)
+
+    EN_REPLY = ("Everything passes and the review is done.\n"
+                "Next I will run the frontend tests and report back.\n")
+
+    def test_claude_display_whole_reply_in_another_language(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude()}
+        self.run_hook("prompt", {"session_id": "d6", "prompt_id": "p1", "prompt": "검토 결과 알려줘"}, env)
+        out = self._display("d6", self.EN_REPLY, env)
+        self.assertEqual(out["hookSpecificOutput"]["displayContent"],
+                         "모두 통과했고 검토도 끝났습니다.\n모두 한국어로 옮긴 문장입니다.\n")
+        # a short line of the same message, alone too short to tell, is translated too
+        out = self._display("d6", "All done.\n", env, index=1)
+        self.assertEqual(out["hookSpecificOutput"]["displayContent"], "모두 한국어로 옮긴 문장입니다.\n")
+        self.assertIsNone(self.run_hook("stop", {"session_id": "d6", "prompt_id": "p1", "stop_hook_active": False,
+                                                 "last_assistant_message": self.EN_REPLY + "All done."}, env))
+
+    def test_claude_display_whole_reply_left_untranslated_is_asked_once(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude(fail=True)}
+        self.run_hook("prompt", {"session_id": "d7", "prompt_id": "p1", "prompt": "검토 결과 알려줘"}, env)
+        self.assertIsNone(self._display("d7", self.EN_REPLY, env))
+        out = self.run_hook("stop", {"session_id": "d7", "prompt_id": "p1", "stop_hook_active": False,
+                                     "last_assistant_message": self.EN_REPLY}, env)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("written in English", out["reason"])
+        # a later turn the display step handled is not affected by the earlier failure
+        self.run_hook("prompt", {"session_id": "d7", "prompt_id": "p2", "prompt": "다시 알려줘"}, env)
+        self.assertIsNone(self.run_hook("stop", {"session_id": "d7", "prompt_id": "p2", "stop_hook_active": False,
+                                                 "last_assistant_message": "보통 tricky한 부분이 있습니다."}, env))
+
+    def test_claude_hooks_are_not_codex(self):
+        # Claude Code's MessageDisplay sends turn_id too; settings must still come from ~/.claude
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home, "CODEX_HOME": self.data,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude()}
+        self.run_hook("prompt", {"session_id": "d4", "prompt_id": "p1", "prompt": "응"}, env)   # default_language ko
+        out = self._display("d4", "보통 one week 걸립니다.\n", env)
+        self.assertEqual(out["hookSpecificOutput"]["displayContent"], "보통 일주일 걸립니다.\n")
+
+    def test_nested_rewrite_session_is_left_alone(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home, "PURE_LANGUAGE_NESTED": "1"}
+        self.assertIsNone(self.run_hook("prompt", {"session_id": "d5", "prompt": "면접은 몇 번 하나요?"}, env))
 
     def test_sticky_across_processes(self):
         env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home}
@@ -1490,6 +1635,15 @@ class HookLauncher(unittest.TestCase):
         for event, arg in (("UserPromptSubmit", "prompt"), ("Stop", "stop"), ("PostToolUse", "tool")):
             cmd = hooks[event][0]["hooks"][0]["command"]
             self.assertTrue(cmd.startswith('sh "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh" %s || python3 ' % arg), cmd)
+        self.assertIn("display", hooks["MessageDisplay"][0]["hooks"][0]["command"])
+        # Codex has no MessageDisplay: its manifest points at the same hooks without it
+        with open(os.path.join(ROOT, ".codex-plugin", "plugin.json"), encoding="utf-8") as fh:
+            codex_path = json.load(fh)["hooks"]
+        with open(os.path.join(ROOT, codex_path), encoding="utf-8") as fh:
+            codex = json.load(fh)["hooks"]
+        self.assertEqual(sorted(codex), sorted(set(hooks) - {"MessageDisplay"}))
+        for event in codex:
+            self.assertEqual(codex[event][0]["hooks"][0]["command"], hooks[event][0]["hooks"][0]["command"])
         with open(os.path.join(ROOT, "hooks", "run.sh"), "rb") as fh:
             self.assertNotIn(b"\r", fh.read())
         with open(os.path.join(ROOT, ".gitattributes"), encoding="utf-8") as fh:

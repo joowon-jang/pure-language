@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" prompt || python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/run.py\" prompt || python \"${CLAUDE_PLUGIN_ROOT}/hooks/run.py\" prompt",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" tool || python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/run.py\" tool || python \"${CLAUDE_PLUGIN_ROOT}/hooks/run.py\" tool",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" stop || python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/run.py\" stop || python \"${CLAUDE_PLUGIN_ROOT}/hooks/run.py\" stop",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

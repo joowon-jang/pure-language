@@ -104,12 +104,13 @@ Code and Codex ask the model to repeat the reply in the right language.
 | | Guard before the answer | How a leaking answer is fixed |
 |---|---|---|
 | Hermes Agent | `pre_llm_call` | the answer is **replaced** by a rewritten copy (`transform_llm_output`) |
-| Oh My Pi | hidden message (`before_agent_start`) | the finished message is **replaced** (`assistant_message`); while it streams, a display renderer hides leaked words |
-| Pi | hidden message (`before_agent_start`) | the finished message is **replaced** (`message_end`); the screen redraws with the fix |
+| Oh My Pi | hidden message (`before_agent_start`) | the finished message is **replaced** (`assistant_message`); while it streams, a display renderer hides leaked words; only a reply left in another language altogether is asked for again (`session_stop`) |
+| Pi | hidden message (`before_agent_start`) | the finished message is **replaced** (`message_end`); the screen redraws with the fix; only a reply left in another language altogether is asked for again (`agent_before_settle`) |
 | OpenClaw | `before_prompt_build` | the draft is rejected and the model writes the whole reply again (`before_agent_finalize` → revise); outgoing replies are cleaned too (`reply_payload_sending`, `message_sending`) |
-| DeepSeek Harness | `systemPrompt.section` | `text` blocks are cleaned or **rewritten in-stream** before display and storage (`llm/stream`, when `stream_buffer` is on); unfixable leaks steer one correction (`agent/turn-stopping`) |
-| OpenCode (v2) | `session.hook("context")` | the finished reply is checked on `experimental.idle` and the model is asked to restate the leaked sentences (`session.synthetic`) |
-| Claude Code / Codex | `UserPromptSubmit` | the model is asked to restate the affected sentences (`Stop`); a progress note in another language gets a correction next to the tool result (`PostToolUse`) |
+| DeepSeek Harness | `systemPrompt.section` | `text` blocks are cleaned or **rewritten in-stream** before display and storage (`llm/stream`, when `stream_buffer` is on); a reply left in another language altogether steers one correction (`agent/turn-stopping`) |
+| OpenCode (v2) | `session.hook("context")` | the finished reply is checked on `experimental.idle` and the model adds a short list of replacements, `original` → translation, without repeating its sentences (`session.synthetic`) |
+| Claude Code | `UserPromptSubmit` | leaking lines are **rewritten before they are shown** (`MessageDisplay`), answers and progress notes alike; the transcript keeps the original, and a progress note in another language also gets a correction next to the tool result (`PostToolUse`) |
+| Codex | `UserPromptSubmit` | the model adds a short list of replacements, `original` → translation, without repeating its sentences (`Stop`); a progress note in another language gets a correction next to the tool result (`PostToolUse`) |
 
 By default every leaking line is **rewritten by a model**. Word tables and Hanja
 readings can read awkwardly (Japanese `書類選考` read as Korean sounds gives a
@@ -137,8 +138,8 @@ never lost.
   turn inside Claude Code and fires no finalize or transcript hook, so only the
   guard and outgoing replies are handled; the stored history keeps the raw
   reply. The embedded runtime (API-key providers) gets the full pipeline.
-* **OpenCode (v2):** OpenCode v2 removed the old `experimental.text.complete` hook, so answers cannot be rewritten in place after streaming. Like Claude Code / Codex, leaked replies are caught on `experimental.idle` and trigger a follow-up restatement turn.
-* **DeepSeek Harness (`dsh`):** with `stream_buffer: true` (default), `reasoning` and `tool-call` deltas stream live, while each `text` block is buffered until it completes so leaked words never flash on screen and only cleaned text is saved. Set `"stream_buffer": false` to stream raw text deltas immediately and fall back to `agent/turn-stopping` restatement instead.
+* **OpenCode (v2):** OpenCode v2 removed the old `experimental.text.complete` hook, so answers cannot be rewritten in place after streaming. Like Claude Code / Codex, leaked replies are caught on `experimental.idle` and trigger a follow-up turn listing the replacements (OpenCode has no API to edit a message, and its model-call hook covers only AI SDK providers).
+* **DeepSeek Harness (`dsh`):** with `stream_buffer: true` (default), `reasoning` and `tool-call` deltas stream live, while each `text` block is buffered until it completes so leaked words never flash on screen and only cleaned text is saved. Set `"stream_buffer": false` to stream raw text deltas immediately and fall back to an `agent/turn-stopping` replacement list instead.
 * **OpenClaw on Windows:** reloading a plugin in a running Gateway can fail with
   `EPERM` while OpenClaw links its own package; restart the Gateway instead.
 
@@ -173,6 +174,12 @@ install folders (python.org, uv). The Microsoft Store placeholders for `python3`
 `python` are skipped, so they no longer fail every hook with "Python was not found".
 The Python found is remembered in the plugin data folder (`python-path`), so later
 hooks skip the search; delete that file after moving Python.
+In Claude Code the rewrite runs through your own `claude` (`claude -p` with a small
+model, `haiku` unless `rewrite_model` says otherwise, no tools, no settings and no saved
+session), so it uses your login and plan. Clean lines are shown at once; a leaking line
+waits for the rewrite (a few seconds). If the rewrite fails, the word tables fix what they
+can and the line is shown. Since the answer is already fixed on screen, Claude Code asks
+for no correction turn; Claude Code versions without `MessageDisplay` and Codex still do.
 With no Python at all, Claude Code shows one notice and the checks stay off. Where
 there is no `sh`, the hooks fall back to `python3`, then `python`.
 
@@ -259,17 +266,17 @@ Optional JSON file; every key is optional.
 | Key | Default | Meaning |
 |---|---|---|
 | `default_language` | `en` | Language code used when a message is too short to detect and there is no earlier turn (dropdown in Hermes and OpenClaw; JSON setting elsewhere). Codes: `am` (Amharic), `ar` (Arabic), `bg` (Bulgarian), `bn` (Bengali), `bo` (Tibetan), `cs` (Czech), `da` (Danish), `de` (German), `el` (Greek), `en` (English), `es` (Spanish), `fa` (Persian), `fi` (Finnish), `fr` (French), `gu` (Gujarati), `he` (Hebrew), `hi` (Hindi), `hu` (Hungarian), `hy` (Armenian), `id` (Indonesian), `it` (Italian), `ja` (Japanese), `ka` (Georgian), `kk` (Kazakh), `km` (Khmer), `kn` (Kannada), `ko` (Korean), `lo` (Lao), `ml` (Malayalam), `mn` (Mongolian), `mr` (Marathi), `ms` (Malay), `my` (Burmese), `ne` (Nepali), `nl` (Dutch), `no` (Norwegian), `pa` (Punjabi), `pl` (Polish), `pt` (Portuguese), `ro` (Romanian), `ru` (Russian), `si` (Sinhala), `sr` (Serbian), `sv` (Swedish), `sw` (Swahili), `ta` (Tamil), `te` (Telugu), `th` (Thai), `tl` (Filipino), `tr` (Turkish), `uk` (Ukrainian), `ur` (Urdu), `vi` (Vietnamese), `zh` (Chinese) |
-| `rewrite` | `true` | Hermes: rewrite unfixable lines with the model (off = local rules and `⚠` only) |
+| `rewrite` | `true` | Hermes / Claude Code: rewrite unfixable lines with the model (off = local rules and `⚠` only) |
 | `hold_stream` | `false` | Hermes: do not stream; show only the cleaned answer. If the cleaner fails, Hermes shows a fixed notice instead of the answer. On a Hermes with `transform_interim_message`, progress notes are cleaned before they are shown (a note that stays in another language is hidden); without it they are hidden |
 | `timeout` | `15` | Hard deadline in seconds for the rewrite call (5–20). Hermes cancels a hook after 30 s and then skips it for 60 s, so the plugin stops waiting first and keeps the local fixes. After two failures or timeouts in a row, model rewrites pause for 2 minutes; one success clears the count |
-| `max_lines` | `20` | Hermes: most lines sent in one rewrite call |
-| `stop_action` | `rewrite` | Claude Code / Codex: `rewrite` asks for a short correction, `off` only injects the guard |
+| `max_lines` | `20` | Hermes / Claude Code: most lines sent in one rewrite call |
+| `stop_action` | `rewrite` | Codex (and Claude Code without `MessageDisplay`): `rewrite` asks for a short correction, `off` only injects the guard |
 | `stop_min_hits` | `1` | Claude Code / Codex / OpenClaw / Pi / OpenCode / DeepSeek Harness: distinct leaked words needed before asking the model for a correction (an extra turn). Raise it to save cost; fewer only tighten the rule for the next turn. A reply in the wrong language always triggers it |
 | `mark` | `false` | Put ⚠ after a leak that neither the model nor the rules could fix (default: leave it as written) |
 | `tool_reminder` | `true` | Claude Code / Codex: after a tool call whose progress note was in another language, add a one-line correction next to the tool result (nothing while notes stay in the answer language). Hermes / OpenCode / DeepSeek Harness: add the one-line rule after each tool result, so progress notes written after reading (usually English) tool output stay in the answer language. English output in an English turn is left alone. On Hermes, when a progress note comes out in another language (or earlier notes in the conversation did), the next tool result says so explicitly, and later requests show the model that note in the answer language (`llm_request` middleware) so it does not copy it |
-| `stream_buffer` | `true` | DeepSeek Harness: buffer each `text` block inside `llm/stream` so leaking lines are cleaned/rewritten before display and storage (`false` streams raw text deltas immediately and relies on `agent/turn-stopping` restatement) |
+| `stream_buffer` | `true` | DeepSeek Harness: buffer each `text` block inside `llm/stream` so leaking lines are cleaned/rewritten before display and storage (`false` streams raw text deltas immediately and relies on an `agent/turn-stopping` replacement list) |
 | `local_fix` | `fallback` | `fallback`: the model rewrites every leaking line, word tables and Hanja readings only when it cannot. `first`: rules first, the model only for what they cannot fix (cheaper, can read awkwardly) |
-| `rewrite_model` | (empty) | Oh My Pi / Pi / DeepSeek Harness: model for rewrites as `provider/id` (default: Oh My Pi's `@smol` role, then the session/active model). OpenClaw: model ref for `api.runtime.llm.complete`; choosing one needs `plugins.entries.pure-language.llm.allowModelOverride: true` |
+| `rewrite_model` | (empty) | Claude Code: model for `claude -p --model` (alias or full name; empty = `haiku`). Oh My Pi / Pi / DeepSeek Harness: model for rewrites as `provider/id` (default: Oh My Pi's `@smol` role, then the session/active model). OpenClaw: model ref for `api.runtime.llm.complete`; choosing one needs `plugins.entries.pure-language.llm.allowModelOverride: true` |
 | `log` | `false` | Write leak snippets (about 20 characters around each hit, never whole answers) to a local log |
 
 On Hermes the rewrite call uses the plugin's own auxiliary slot,
@@ -309,8 +316,8 @@ The plugin is built to add as few tokens as possible:
 * **Clean answers:** no model call at all.
 * **Leaky answers:** only the lines (long lines: only the sentences) that leak
   are sent, with a short instruction and an output budget sized to the input.
-  Results are cached. OpenClaw, OpenCode and Claude Code / Codex use the session model for
-  one extra pass instead.
+  Results are cached. Claude Code sends them to a small model through your `claude`.
+  OpenClaw, OpenCode and Codex use the session model for one extra pass instead.
 * **Rewrite model:** any small model is enough; `claude-haiku-4-5` handled both
   single-word fixes and whole-answer rewrites in testing.
 * To trade quality for cost, set `"local_fix": "first"` and raise `stop_min_hits`.
@@ -322,8 +329,10 @@ The plugin is built to add as few tokens as possible:
   seconds and a few hundred tokens). Oh My Pi / Pi / DeepSeek Harness: the same rewrite through the
   host's model library and credentials (`ctx.llm.prepareCall` on DeepSeek Harness). OpenClaw: `api.runtime.llm` (falling
   back to an isolated run through the agent's runtime), and one more model pass
-  for a leaking draft. OpenCode / Claude Code / Codex: a leaky answer triggers one short
-  follow-up turn. Clean answers cost nothing extra.
+  for a leaking draft. Claude Code: the leaking lines go to `claude -p` with a small model
+  (`haiku` by default; about 3–5 seconds and well under a cent per call, on your plan).
+  OpenCode / Codex: a leaky answer triggers one short follow-up turn. Clean answers cost
+  nothing extra.
 * **Request rewriting (Hermes).** Progress notes of earlier steps that are in
   another language are replaced, in the request only, by a rewritten copy (one
   bounded model call for up to 8 notes, cached). The stored transcript is not
@@ -333,15 +342,17 @@ The plugin is built to add as few tokens as possible:
   `tool_reminder: false` turns the latter off). Claude Code / Codex add a one-line correction
   after a tool call only when the progress note before it was in another language.
 * **Network.** None of its own. The only network use is the model call above,
-  made by the host with the host's own credentials. The plugin never reads
+  made by the host (in Claude Code, by your own `claude` CLI) with its own credentials. The plugin never reads
   credential files.
 * **Local files.** Claude Code / Codex keep a small per-session state file
   (target language, allowed languages, the words of your last message) in the
   plugin data directory, or `~/.pure-language/` when the host gives none; files
   idle for 7 days are deleted, as are the empty markers that keep a progress-note correction
-  from being sent twice; `python-path` holds the Python the hooks run. Hermes, OpenClaw, Pi, Oh My Pi, OpenCode and DeepSeek Harness keep this in memory only. The optional
+  from being sent twice; `python-path` holds the Python the hooks run, and a `display-` file
+  per session tracks the code block an answer is in and whether a rewrite is running. Hermes, OpenClaw, Pi, Oh My Pi, OpenCode and DeepSeek Harness keep this in memory only. The optional
   log is described above.
-* No telemetry, no background processes, no shell commands.
+* No telemetry and no background processes. The only command run is Claude Code's own
+  `claude -p` for a rewrite, with no tools, no settings (so no hooks) and no saved session.
 
 ## Development
 

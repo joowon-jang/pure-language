@@ -2,19 +2,25 @@
 """pure-language hook for Claude Code and Codex.
 
     run.py prompt   UserPromptSubmit: pick the turn language, inject the guard
-    run.py stop     Stop: check the finished answer; if other languages leaked in,
-                    ask the model to restate only those sentences
+    run.py stop     Stop: check the finished answer; if other languages leaked in and the
+                    host could not fix it in place, ask for the replacements only
     run.py tool     PostToolUse: a progress note in another language gets a correction
                     next to the tool result
+    run.py display  MessageDisplay (Claude Code): leaked lines are rewritten before they
+                    are shown, by a small model through the user's own `claude`
 
-Neither host can replace an answer in place, so the Stop step adds a short
-correction instead. Standard library only; never fails the host (always exit 0).
+Claude Code shows the fixed text in place (the transcript keeps the original), so the
+Stop step asks for no correction there. Codex cannot replace an answer, so its Stop step
+asks the model to restate the leaked sentences. Standard library only; never fails the
+host (always exit 0).
 """
 
 import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 
@@ -26,7 +32,11 @@ from engine import settings as S      # noqa: E402
 
 
 def _is_codex(data):
-    return "turn_id" in data or bool(os.environ.get("PLUGIN_ROOT"))
+    # Codex sets PLUGIN_ROOT and sends turn_id; Claude Code sends prompt_id with every event
+    # and turn_id with MessageDisplay only
+    if os.environ.get("PLUGIN_ROOT"):
+        return True
+    return "turn_id" in data and "prompt_id" not in data and data.get("hook_event_name") != "MessageDisplay"
 
 
 def _settings(codex):
@@ -68,7 +78,7 @@ def _save(session, data):
     cutoff = time.time() - 7 * 86400
     for name in os.listdir(_data_dir()):
         p = os.path.join(_data_dir(), name)
-        if name.startswith(("session-", "note-")):
+        if name.startswith(("session-", "note-", "display-")):
             try:
                 if os.path.getmtime(p) < cutoff:
                     os.remove(p)
@@ -125,11 +135,13 @@ def _feedback(target, hits):
             words.append(w)
     name = E.LANG_NAMES.get(target, target)
     shown = ", ".join("`%s`" % w for w in words[:12])
+    # The reply cannot be changed any more; restating its sentences showed each one twice and
+    # the reader could not tell what changed. Only the replacements are listed.
     return ("[pure-language] Your last reply mixed in text that is not %s: %s. "
-            "Restate only the sentences that contain it, rewritten entirely in %s, as a short "
-            "correction under a one-line heading in %s. Do not repeat the rest of the reply. "
-            "Keep code, paths, proper nouns and acronyms as they are; quoted command output or error "
-            "messages go in a code block." % (name, shown, name, name))
+            "Do not write the reply or any of its sentences again. "
+            "Under a one-line heading in %s, list each of these once as `original` → its %s "
+            "replacement, one per line; that is the whole correction. Keep code, paths, proper nouns "
+            "and acronyms as they are." % (name, shown, name, name))
 
 
 _TOOL_TYPES = {"tool_result", "function_call_output", "custom_tool_call_output", "exec_command_end",
@@ -277,11 +289,22 @@ def on_stop(data, codex):
     if not turn or turn.get("skip") or not text:
         return _emit({}) if codex else None
     target = turn["target"]
+    shown = not codex and _display_done(session)
+    unfixed = shown and _display_load(session).get("unfixed_whole") == (data.get("prompt_id") or "")
     hits = E.leaks(text, set(turn.get("user", [])), set(turn.get("user_cjk", [])), target=target,
                    allowed=frozenset(turn.get("allowed") or [target]), user_text=turn.get("text", ""),
                    context=_turn_tool_output(data.get("transcript_path"), turn.get("text", "")))
     if not hits:
         return _emit({}) if codex else None
+    if shown:
+        # The display step already showed the answer fixed: a correction turn would only
+        # repeat it. Tighten the rule for the next turn instead; only a reply the display
+        # step could not translate at all is asked for again.
+        st["leaked"] = True
+        _save(session, st)
+        hits = [h for h in hits if str(h[0]).startswith("whole")] if unfixed else []
+        if not hits:
+            return None
     if cfg["log"]:
         E.write_log(os.path.join(base, "pure-language.log"), session,
                     [("[%s] %s" % (target, h[0]),) + tuple(h[1:]) for h in hits])
@@ -297,8 +320,179 @@ def on_stop(data, codex):
     _emit({"decision": "block", "reason": msg})
 
 
+# ------------------------------------------------------------------ display (Claude Code)
+_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+_REWRITE_TAIL = (" A tool, command or library name in plain text: describe it in %s and add the name once "
+                 "right after it in parentheses and backticks, e.g. Rust 정적 검사(`clippy`).")
+_TRIP_AFTER, _PAUSE = 2, 120          # model rewrites pause for 2 minutes after two failures in a row
+
+
+def _display_file(session):
+    h = hashlib.sha1((session or "default").encode("utf-8")).hexdigest()[:16]
+    return os.path.join(_data_dir(), "display-%s.json" % h)
+
+
+def _display_load(session):
+    try:
+        with open(_display_file(session), encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def _display_save(session, ds):
+    path = _display_file(session)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(ds, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _display_done(session, wait=45.0):
+    """True when this session's host shows answers through the display step and no rewrite
+    is still running (one that started over ``wait`` seconds ago is taken as failed)."""
+    ds = _display_load(session)
+    if not ds.get("seen"):
+        return False
+    end = time.time() + wait
+    while ds.get("pending") and time.time() < end and time.time() - ds["pending"] < wait:
+        time.sleep(0.2)
+        ds = _display_load(session)
+    return not ds.get("pending") or time.time() - ds["pending"] >= wait
+
+
+def _fence_after(text, fence):
+    """The code fence still open after ``text`` ("" when none), given the one open before it."""
+    for line in text.splitlines():
+        m = _FENCE_RE.match(line)
+        if not m:
+            continue
+        mark = m.group(1)
+        if not fence:
+            fence = mark
+        elif mark[0] == fence[0] and len(mark) >= len(fence) and not line.strip()[len(mark):].strip():
+            fence = ""
+    return fence
+
+
+def _claude_rewriter(cfg, ds, session):
+    """The engine's rewriter, through the user's own ``claude`` (their login and quota):
+    a small model with no tools, no settings (so no hooks) and no saved session."""
+    exe = os.environ.get("CLAUDE_CODE_EXECPATH") or shutil.which("claude")
+    if not cfg["rewrite"] or not exe or time.time() < ds.get("paused_until", 0):
+        return None
+
+    def rewrite(lines, target, allowed, sample):
+        name = E.LANG_NAMES.get(target, target)
+        system = E.rewrite_instructions(target, allowed, sample, lines) + _REWRITE_TAIL % name
+        env = dict(os.environ, PURE_LANGUAGE_NESTED="1")
+        try:
+            p = subprocess.run([exe, "-p", "--model", cfg["rewrite_model"] or "haiku", "--setting-sources", "",
+                                "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands",
+                                "--tools", "", "--output-format", "json", "--json-schema", json.dumps(E.REWRITE_SCHEMA),
+                                "--system-prompt", system],
+                               input=E.number_lines(lines).encode("utf-8"), capture_output=True,
+                               timeout=cfg["timeout"], env=env)
+            out = json.loads(p.stdout.decode("utf-8", "replace"))
+            got = E.parse_rewrite(out.get("structured_output"), len(lines)) if not out.get("is_error") else None
+        except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
+            got = None
+        if got is None:
+            ds["fails"] = ds.get("fails", 0) + 1
+            if ds["fails"] >= _TRIP_AFTER:
+                ds["fails"], ds["paused_until"] = 0, time.time() + _PAUSE
+            raise RuntimeError("model rewrite failed")
+        ds["fails"] = 0
+        return got
+    return rewrite
+
+
+def on_display(data, codex):
+    """MessageDisplay: Claude Code shows each batch of finished lines of an answer or a
+    progress note only after this returns. Lines that leak are rewritten (model first,
+    word tables and Hanja readings as the fallback) and shown in place of the original;
+    clean lines pass at once. The transcript and what the model sees keep the original."""
+    delta = data.get("delta")
+    if not isinstance(delta, str) or not delta.strip():
+        return
+    cfg, base = _settings(codex)
+    session = data.get("session_id") or "default"
+    ds = _display_load(session)
+    ds["seen"] = True
+    mid = data.get("message_id") or ""
+    if ds.get("message") != mid:
+        ds["message"], ds["fence"], ds["acc"] = mid, "", ""
+    fence = ds.get("fence", "")
+    ds["fence"] = _fence_after(delta, fence)
+    # the message so far: a batch is a few lines, too short alone to tell a reply written in
+    # another language from a quoted line
+    ds["acc"] = (ds.get("acc", "") + delta)[-6000:]
+    turn = _load(session).get("turn") or {}
+    if not turn or turn.get("skip"):
+        return _display_save(session, ds)
+    target = turn["target"]
+    kw = dict(target=target, allowed=frozenset(turn.get("allowed") or [target]), user_text=turn.get("text", ""))
+    user, user_cjk = set(turn.get("user", [])), set(turn.get("user_cjk", []))
+    head = fence + "\n" if fence else ""      # a batch inside an open code block stays code
+    text = head + delta
+    lang = E.wrong_language(ds["acc"], target, kw["allowed"], min_letters=12)
+    if lang:
+        return _display_whole(data, cfg, base, session, ds, text, head, delta, lang, kw)
+    if not E.leaks(text, user, user_cjk, **kw):
+        return _display_save(session, ds)
+    context = _turn_tool_output(data.get("transcript_path"), turn.get("text", ""))
+    if not E.leaks(text, user, user_cjk, context=context, **kw):
+        return _display_save(session, ds)
+    ds["pending"] = time.time()
+    _display_save(session, ds)
+    try:
+        fixed, hits = E.clean(text, user, user_cjk, rewriter=_claude_rewriter(cfg, ds, session),
+                              max_lines=cfg["max_lines"], context=context, local_first=cfg["local_fix"] == "first",
+                              mark=cfg["mark"], retry_within=float(cfg["timeout"]), **kw)
+    finally:
+        ds["pending"] = None
+        _display_save(session, ds)
+    _display_emit(cfg, base, session, target, head, delta, fixed, hits)
+
+
+def _display_whole(data, cfg, base, session, ds, text, head, delta, lang, kw):
+    """A message written in another language altogether: every prose line of the batch is
+    rewritten. What stays untranslated is noted for Stop, the one case worth asking again."""
+    ds["pending"] = time.time()
+    _display_save(session, ds)
+    hits = []
+    fixed = text
+    try:
+        fixed = E._whole_rewrite(text, kw["target"], kw["allowed"], kw["user_text"],
+                                 _claude_rewriter(cfg, ds, session), lang, hits,
+                                 limit=max(60, int(cfg["max_lines"])))
+    finally:
+        ds["pending"] = None
+        if any(h[0].startswith("whole") for h in hits) and not any(h[0] == "rewritten" for h in hits):
+            ds["unfixed_whole"] = data.get("prompt_id") or ""
+        _display_save(session, ds)
+    _display_emit(cfg, base, session, kw["target"], head, delta, fixed, hits)
+
+
+def _display_emit(cfg, base, session, target, head, delta, fixed, hits):
+    fixed = fixed[len(head):] if head and fixed.startswith(head) else fixed
+    tail = delta[len(delta.rstrip("\r\n")):]
+    fixed = fixed.rstrip("\r\n") + tail
+    if hits:
+        st = _load(session)
+        st["leaked"] = True       # the next turn gets the full rule
+        _save(session, st)
+        if cfg["log"]:
+            E.write_log(os.path.join(base, "pure-language.log"), session,
+                        [("[%s] display-%s" % (target, h[0]),) + tuple(h[1:]) for h in hits])
+    if fixed != delta:
+        _emit({"hookSpecificOutput": {"hookEventName": "MessageDisplay", "displayContent": fixed}})
+
+
 def main():
     event = sys.argv[1] if len(sys.argv) > 1 else ""
+    if os.environ.get("PURE_LANGUAGE_NESTED"):
+        return 0          # the rewrite call's own session: nothing to check
     try:
         raw = sys.stdin.buffer.read().decode("utf-8", "replace")
         data = json.loads(raw) if raw.strip() else {}
@@ -312,6 +506,8 @@ def main():
             on_stop(data, codex)
         elif event == "tool":
             on_tool(data, codex)
+        elif event == "display":
+            on_display(data, codex)
     except Exception as exc:  # never break the host
         sys.stderr.write("pure-language: %s\n" % exc)
         if event == "stop" and codex:

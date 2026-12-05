@@ -16,6 +16,8 @@ DEFAULTS = {
                                 #   for a correction (an extra turn); a wrong-language reply always does
     "local_fix": "fallback",    # "fallback": the model rewrites every leaking line, word tables and
                                 #   Hanja readings only when it cannot; "first": rules first (cheaper)
+    "rewrite_model": "",        # Claude Code: model that rewrites leaked lines before they are shown,
+                                #   through the user's own `claude` (alias or full name); empty = haiku
     "tool_reminder": True,      # Hermes: add the one-line rule after each tool result, where progress
                                 #   notes start drifting into the tool output's language
     "mark": False,              # put ⚠ after a leak neither the model nor the rules could fix
@@ -61,6 +63,7 @@ def load(paths, inline=None):
         cfg["stop_action"] = "rewrite"
     if cfg["local_fix"] not in ("fallback", "first"):
         cfg["local_fix"] = "fallback"
+    cfg["rewrite_model"] = cfg["rewrite_model"].strip() if isinstance(cfg["rewrite_model"], str) else ""
     if not isinstance(cfg["default_language"], str) or not cfg["default_language"].strip():
         cfg["default_language"] = "en"
     else:

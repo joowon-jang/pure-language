@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import * as E from "./engine.mjs";
 import { loadSettings } from "./settings.mjs";
-import { Turns, toolText, toolReminder, makeRewriter, parseLines, cleanAnswer, feedback, worthAsking, engineOpts, debug } from "./common.mjs";
+import { wholeHits, Turns, toolText, toolReminder, makeRewriter, parseLines, cleanAnswer, feedback, worthAsking, engineOpts, debug } from "./common.mjs";
 
 export const name = "pure-language";
 export const inject = ["llm", "systemPrompt"];
@@ -366,9 +366,13 @@ export function apply(ctx, config = {}) {
 
   ctx.on("agent/turn-stopping", async ({ agent }) => {
     const turn = turns.get(sessionOf(agent));
-    if (!turn || turn.skip || turn.asked || !worthAsking(turn.unresolved, cfg)) return;
+    if (!turn || turn.skip || turn.asked) return;
+    // With stream_buffer the text was fixed before display: words left unfixed only tighten
+    // the next turn's rule; only a reply still in another language altogether is asked for.
+    const left = cfg.stream_buffer === false ? turn.unresolved : wholeHits(turn.unresolved);
+    if (!worthAsking(left, cfg)) return;
     turn.asked = true;
-    const msg = feedback(turn.target, turn.unresolved, false);
+    const msg = feedback(turn.target, left, false);
     turn.unresolved = [];
     debug("dsh restatement requested", sessionOf(agent));
     try {

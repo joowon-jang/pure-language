@@ -95,7 +95,7 @@ test("pi: message_end returns a replacement message", async () => {
   assert.equal(out.message.content[0].text, "결과를 확인했습니다.");
 });
 
-test("pi family: no model available -> local fixes, then one restatement request", async () => {
+test("pi family: no model available -> local fixes, no correction turn for leftover words", async () => {
   _setAiForTests(null);
   const pi = fakePi();
   piExt(pi);
@@ -104,10 +104,23 @@ test("pi family: no model available -> local fixes, then one restatement request
   const text = "日本の中途採用에서는 承諾書를 요구합니다. 취소理由是 legally 검토 needed 합니다.";
   const out = await pi.h.message_end[0]({ message: { role: "assistant", content: [{ type: "text", text }] } }, c);
   assert.ok(!out || !out.message.content[0].text.includes("⚠"));
+  // the message was already fixed in place: a correction turn would only repeat it
+  assert.equal(await pi.h.agent_before_settle[0]({ entries: [] }, c), undefined);
+});
+
+test("pi family: a reply left in another language altogether is asked for once", async () => {
+  _setAiForTests(null);
+  const pi = fakePi();
+  piExt(pi);
+  const c = ctx("s3w");
+  await pi.h.before_agent_start[0]({ reason: "prompt", prompt: "일본 취업 절차를 알려줘", systemPrompt: [] }, c);
+  const text = "Most companies in Japan hire new graduates in April. The process usually takes " +
+    "several months and includes document screening, aptitude tests and two or three interviews.";
+  await pi.h.message_end[0]({ message: { role: "assistant", content: [{ type: "text", text }] } }, c);
   const r = await pi.h.agent_before_settle[0]({ entries: [] }, c);
   assert.equal(r.continue, true);
   assert.equal(r.entries[0].customType, "pure-language");
-  assert.match(r.entries[0].content, /Restate only the sentences/);
+  assert.match(r.entries[0].content, /written in English/);
   // only once per turn
   assert.equal(await pi.h.agent_before_settle[0]({ entries: [] }, c), undefined);
 });
@@ -664,7 +677,9 @@ test("opencode v2: experimental.idle steers correction once per turn and ignores
   assert.equal(oc.synthetics.length, 1);
   assert.equal(oc.synthetics[0].delivery, "steer");
   assert.equal(oc.synthetics[0].resume, true);
-  assert.match(oc.synthetics[0].text, /Restate only the sentences/);
+  // the reply cannot be changed: only the replacements are asked for, no sentence again
+  assert.match(oc.synthetics[0].text, /Do not write the reply or any of its sentences again/);
+  assert.match(oc.synthetics[0].text, /`schedule`, `tricky`/);
 
   // Repeated idle or synthetic prompt re-entry does not overwrite language or re-trigger
   await oc.sessionHooks.prompt[0]({ sessionID: "oc2", prompt: { text: oc.synthetics[0].text } });
@@ -907,12 +922,18 @@ test("dsh: preserves replayState on clean replies, skips auxiliary calls, handle
   assert.equal(host.steered.length, 0);
 });
 
-test("dsh: falls back from broken rewrite_model, steers on unfixable leak, supports delta-only & aborted", async () => {
+test("dsh: falls back from broken rewrite_model, steers only for a reply left untranslated, supports delta-only & aborted", async () => {
   const host = fakeDshHost({ rewrite_model: "bad/m" }, {
     sessionId: "dsh-fallback",
     adapterStream: async function* (req) {
       if (req.purpose === "pure-language-rewrite") {
         throw new Error(req.provider === "bad" ? "bad route" : "main rewrite failed");
+      }
+      if (req.englishCase) {
+        yield { type: "text-delta", index: 0, text: "Most companies in Japan hire new graduates in April. The process " +
+          "usually takes several months and includes document screening and two or three interviews." };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
       }
       if (req.abortCase) {
         yield { type: "text-delta", index: 0, text: "partially tricky " };
@@ -935,10 +956,17 @@ test("dsh: falls back from broken rewrite_model, steers on unfixable leak, suppo
     ["bad/m", "main/big"],
   );
 
+  // the text was fixed before display: leftover words only tighten the next turn's rule
+  await host.runTurnStopping();
+  assert.equal(host.steered.length, 0);
+
+  // a reply the rewrite could not translate at all is asked for once
+  host.emitInbox(host.userMsg("일본 취업 알려줘"));
+  await collectChunks(host.runStream({ provider: "main", model: "big", sessionId: "dsh-fallback", englishCase: true }));
   await host.runTurnStopping();
   assert.equal(host.steered.length, 1);
   assert.equal(host.steered[0].source.kind, "pure-language");
-  assert.match(host.steered[0].content[0].text, /Restate only the sentences/);
+  assert.match(host.steered[0].content[0].text, /written in English/);
   // Second turn-stopping does not steer twice
   await host.runTurnStopping();
   assert.equal(host.steered.length, 1);

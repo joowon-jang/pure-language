@@ -164,11 +164,13 @@ export function feedback(target, hits, whole_reply = false) {
     if (w && !words.includes(w)) words.push(w);
   }
   const shown = words.slice(0, 12).map((w) => "`" + w + "`").join(", ");
+  // The reply cannot be changed any more; restating its sentences showed each one twice and
+  // the reader could not tell what changed. Only the replacements are listed.
   return `[pure-language] Your last reply mixed in text that is not ${name}: ${shown}. ` +
-    `Restate only the sentences that contain it, rewritten entirely in ${name}, as a short ` +
-    `correction under a one-line heading in ${name}. Do not repeat the rest of the reply. ` +
-    "Keep code, paths, proper nouns and acronyms as they are; quoted command output or error " +
-    "messages go in a code block.";
+    "Do not write the reply or any of its sentences again. " +
+    `Under a one-line heading in ${name}, list each of these once as \`original\` → its ${name} ` +
+    "replacement, one per line; that is the whole correction. Keep code, paths, proper nouns " +
+    "and acronyms as they are.";
 }
 
 /** True when leftover hits are worth an extra model turn. */
@@ -177,6 +179,11 @@ export function worthAsking(hits, cfg) {
   if (hits.some((h) => String(h[0]).startsWith("whole"))) return true;
   return new Set(hits.map((h) => String(h[1]))).size >= cfg.stop_min_hits;
 }
+
+/** Whole-reply hits: the reply is in another language altogether. Hosts that already fixed
+ * the reply in place ask for a correction only for these (one more copy of a sentence that
+ * was fixed on screen only repeats it). */
+export const wholeHits = (hits) => hits.filter((h) => String(h[0]).startsWith("whole"));
 
 /** Hits that still need attention after cleaning (unfixed leaks). */
 export const unresolvedHits = (hits) => hits.filter((h) => /(?:mark|rewrite)$/.test(String(h[0])));

@@ -4,14 +4,14 @@
 //   tool_result          remember tool output (quoting it verbatim is allowed)
 //   assistant_message    Oh My Pi: clean each finished assistant message before it is kept
 //   message_end          Pi: same, by returning the replacement message
-//   session_stop         Oh My Pi: if a rewrite was impossible, ask for a short restatement
-//   agent_before_settle  Pi: same
+//   session_stop         Oh My Pi: if the reply is still in another language altogether, ask for it again
+//   agent_before_settle  Pi: same (leftover words only tighten the next turn's rule)
 //
 // Settings: <agent dir>/pure-language.json (Pi: ~/.pi/agent, Oh My Pi: ~/.omp/agent).
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { loadSettings } from "./settings.mjs";
-import { Turns, toolText, makeRewriter, parseLines, cleanAnswer, feedback, worthAsking, debug, displayText } from "./common.mjs";
+import { Turns, toolText, makeRewriter, parseLines, cleanAnswer, feedback, worthAsking, wholeHits, debug, displayText } from "./common.mjs";
 
 // The hosts resolve their own packages only for literal import specifiers, so each
 // name is spelled out (a loop over a list of names fails to resolve).
@@ -265,10 +265,14 @@ export default function pureLanguage(pi) {
 
   const askAgain = (ctx) => {
     const turn = turns.get(sessionOf(ctx));
-    if (!turn || turn.asked || !worthAsking(turn.unresolved, cfg)) return null;
+    if (!turn || turn.asked) return null;
+    // The message was already fixed in place: words left unfixed only tighten the next
+    // turn's rule; only a reply still in another language altogether is asked for again.
+    const left = wholeHits(turn.unresolved);
+    if (!worthAsking(left, cfg)) return null;
     turn.asked = true;
     debug("restatement requested");
-    const msg = feedback(turn.target, turn.unresolved);
+    const msg = feedback(turn.target, left);
     turn.unresolved = [];
     return msg;
   };
