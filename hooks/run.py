@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -403,17 +404,20 @@ def _fence_after(text, fence):
     return fence
 
 
-def _claude_rewriter(cfg, ds, session):
+def _claude_rewriter(cfg, ds, session, base=None):
     """The engine's rewriter, through the user's own ``claude`` (their login and quota):
     a small model with no tools, no settings (so no hooks) and no saved session."""
     exe = os.environ.get("CLAUDE_CODE_EXECPATH") or shutil.which("claude")
     if not cfg["rewrite"] or not exe or time.time() < ds.get("paused_until", 0):
         return None
+    log_path = os.path.join(base, "pure-language.log") if cfg["log"] and base else None
 
-    def rewrite(lines, target, allowed, sample):
+    env = dict(os.environ, PURE_LANGUAGE_NESTED="1")
+
+    def call(lines, target, allowed, sample):
+        """One model call: (lines, None) or (None, why it failed)."""
         name = E.LANG_NAMES.get(target, target)
         system = E.rewrite_instructions(target, allowed, sample, lines) + _REWRITE_TAIL % name
-        env = dict(os.environ, PURE_LANGUAGE_NESTED="1")
         try:
             p = subprocess.run([exe, "-p", "--model", cfg["rewrite_model"] or "haiku", "--setting-sources", "",
                                 "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands",
@@ -421,18 +425,58 @@ def _claude_rewriter(cfg, ds, session):
                                 "--system-prompt", system],
                                input=E.number_lines(lines).encode("utf-8"), capture_output=True,
                                timeout=cfg["timeout"], env=env)
+        except subprocess.TimeoutExpired:
+            return None, "timeout %ds" % cfg["timeout"]
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, "start: %s" % exc
+        try:
             out = json.loads(p.stdout.decode("utf-8", "replace"))
-            got = E.parse_rewrite(out.get("structured_output"), len(lines)) if not out.get("is_error") else None
-        except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
-            got = None
-        if got is None:
+        except ValueError:
+            return None, "exit %s: %s" % (p.returncode, p.stderr.decode("utf-8", "replace").strip()[:80])
+        if not isinstance(out, dict) or out.get("is_error"):
+            return None, "error: %s" % str(out.get("result") if isinstance(out, dict) else out)[:80]
+        got = E.parse_rewrite(out.get("structured_output"), len(lines))
+        return (got, None) if got is not None else (None, "reply not in the expected shape")
+
+    def rewrite(lines, target, allowed, sample):
+        # A long batch (a whole reply in another language) in one call can outlast the
+        # deadline: small chunks run side by side, and each one that answers is kept.
+        chunks = _chunks(lines)
+        if len(chunks) == 1:
+            results = [call(lines, target, allowed, sample)]
+        else:
+            results = [None] * len(chunks)
+
+            def run(k):
+                results[k] = call(chunks[k], target, allowed, sample)
+            threads = [threading.Thread(target=run, args=(k,), daemon=True) for k in range(len(chunks))]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(cfg["timeout"] + 5)
+            results = [r or (None, "timeout %ds" % cfg["timeout"]) for r in results]
+        why = [r[1] for r in results if r[0] is None]
+        if why and log_path:
+            E.write_log(log_path, session, [("[%s] rewrite-failed" % target, "%d/%d" % (len(why), len(results)), w)
+                                            for w in dict.fromkeys(why)])
+        if len(why) == len(results):
             ds["fails"] = ds.get("fails", 0) + 1
             if ds["fails"] >= _TRIP_AFTER:
                 ds["fails"], ds["paused_until"] = 0, time.time() + _PAUSE
-            raise RuntimeError("model rewrite failed")
+            raise RuntimeError("model rewrite failed: %s" % why[0])
         ds["fails"] = 0
-        return got
+        # a chunk that did not answer keeps its lines as written
+        return [l for (got, _), part in zip(results, chunks) for l in (got if got is not None else part)]
     return rewrite
+
+
+def _chunks(lines, size=4, most=6):
+    """Split the lines of one rewrite into at most ``most`` chunks of ``size`` or more lines."""
+    n = len(lines)
+    if n <= size:
+        return [list(lines)]
+    size = max(size, -(-n // most))
+    return [list(lines[i:i + size]) for i in range(0, n, size)]
 
 
 def on_display(data, codex):
@@ -474,7 +518,7 @@ def on_display(data, codex):
     ds["pending"] = time.time()
     _display_save(session, ds)
     try:
-        fixed, hits = E.clean(text, user, user_cjk, rewriter=_claude_rewriter(cfg, ds, session),
+        fixed, hits = E.clean(text, user, user_cjk, rewriter=_claude_rewriter(cfg, ds, session, base),
                               max_lines=cfg["max_lines"], context=context, local_first=cfg["local_fix"] == "first",
                               mark=cfg["mark"], retry_within=float(cfg["timeout"]), **kw)
     finally:
@@ -492,7 +536,7 @@ def _display_whole(data, cfg, base, session, ds, text, head, delta, lang, kw):
     fixed = text
     try:
         fixed = E._whole_rewrite(text, kw["target"], kw["allowed"], kw["user_text"],
-                                 _claude_rewriter(cfg, ds, session), lang, hits,
+                                 _claude_rewriter(cfg, ds, session, base), lang, hits,
                                  limit=max(60, int(cfg["max_lines"])))
     finally:
         ds["pending"] = None

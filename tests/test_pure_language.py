@@ -802,18 +802,22 @@ class CliHooks(unittest.TestCase):
         out = self.run_hook("tool", {"session_id": "x9", "turn_id": "t1", "transcript_path": tr}, env)
         self.assertIn("한국어가 아니었다", out["hookSpecificOutput"]["additionalContext"])
 
-    def _fake_claude(self, fail=False):
+    def _fake_claude(self, fail=False, delay=0, fail_on=""):
         """A stand-in for `claude -p ... --output-format json --json-schema ...`: rewrites the
-        numbered lines it reads and records its arguments and environment."""
+        numbered lines it reads and records its arguments and environment. ``delay``: seconds
+        before answering; ``fail_on``: fail when the input holds this text."""
         script = os.path.join(self.data, "fake_claude.py")
         with open(script, "w", encoding="utf-8") as fh:
             fh.write(
-                "import json, os, re, sys\n"
+                "import json, os, re, sys, time\n"
                 "args = sys.argv[1:]\n"
                 "with open(%r, 'a', encoding='utf-8') as fh:\n"
                 "    fh.write(json.dumps({'args': args, 'nested': os.environ.get('PURE_LANGUAGE_NESTED')}) + '\\n')\n"
                 "if %r: sys.exit(1)\n"
-                "lines = [re.sub(r'^\\d+\\t', '', l) for l in sys.stdin.buffer.read().decode('utf-8').splitlines()]\n"
+                "raw = sys.stdin.buffer.read().decode('utf-8')\n"
+                "time.sleep(%r)\n"
+                "if %r and %r in raw: sys.exit(1)\n"
+                "lines = [re.sub(r'^\\d+\\t', '', l) for l in raw.splitlines()]\n"
                 "fix = {'clippy': 'Rust 정적 검사(`clippy`)', 'one week': '일주일', 'tricky한': '까다로운',"
                 " 'Everything passes and the review is done.': '모두 통과했고 검토도 끝났습니다.'}\n"
                 "out = []\n"
@@ -822,7 +826,8 @@ class CliHooks(unittest.TestCase):
                 "    if not re.search('[\\uac00-\\ud7a3]', l): l = '모두 한국어로 옮긴 문장입니다.'\n"
                 "    out.append(l)\n"
                 "sys.stdout.buffer.write(json.dumps({'is_error': False, 'structured_output': {'lines': out}},"
-                " ensure_ascii=False).encode('utf-8'))\n" % (os.path.join(self.data, "calls.jsonl"), fail))
+                " ensure_ascii=False).encode('utf-8'))\n"
+                % (os.path.join(self.data, "calls.jsonl"), fail, delay, fail_on, fail_on))
         if os.name == "nt":
             exe = os.path.join(self.data, "claude.bat")
             with open(exe, "w", encoding="utf-8") as fh:
@@ -950,6 +955,49 @@ class CliHooks(unittest.TestCase):
         self.run_hook("prompt", {"session_id": "c2", "prompt": "앞으로는 영어로 대답해줘"}, env)
         out = self.run_hook("prompt", {"session_id": "c2", "prompt": "연봉 협상 팁 알려줘"}, env)
         self.assertIn("English", out["hookSpecificOutput"]["additionalContext"])
+
+    def _english_batch(self, n=12):
+        return "".join("Line %d of this reply is written in English for the test.\n" % i for i in range(1, n + 1))
+
+    def test_display_whole_reply_chunks_run_side_by_side(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude(delay=2)}
+        self.run_hook("prompt", {"session_id": "pc", "prompt_id": "p1", "prompt": "결과를 정리해줘"}, env)
+        t0 = time.time()
+        out = self._display("pc", self._english_batch(), env)
+        took = time.time() - t0
+        shown = out["hookSpecificOutput"]["displayContent"].splitlines()
+        self.assertEqual(shown, ["모두 한국어로 옮긴 문장입니다."] * 12)
+        self.assertEqual(len(self._calls()), 3)          # 12 lines: three calls of four
+        self.assertLess(took, 5.5)                        # one after another would take 6 s or more
+
+    def test_display_keeps_the_chunks_that_answered(self):
+        with open(os.path.join(self.home, "pure-language.json"), "w", encoding="utf-8") as fh:
+            json.dump({"default_language": "ko", "log": True}, fh)
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude(fail_on="Line 5 ")}
+        self.run_hook("prompt", {"session_id": "pk", "prompt_id": "p1", "prompt": "결과를 정리해줘"}, env)
+        batch = self._english_batch()
+        shown = self._display("pk", batch, env)["hookSpecificOutput"]["displayContent"].splitlines()
+        orig = batch.splitlines()
+        self.assertEqual(shown[:4] + shown[8:], ["모두 한국어로 옮긴 문장입니다."] * 8)
+        self.assertEqual(shown[4:8], orig[4:8])           # the chunk that failed stays as written
+        with open(os.path.join(self.home, "pure-language.log"), encoding="utf-8") as fh:
+            self.assertIn("rewrite-failed\t1/3", fh.read())
+        name = "display-%s.json" % hashlib.sha1(b"pk").hexdigest()[:16]
+        with open(os.path.join(self.data, name), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh).get("fails"), 0)   # one chunk failing is not a failed rewrite
+
+    def test_chunks(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("pl_run_chunks", os.path.join(ROOT, "hooks", "run.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual([len(c) for c in mod._chunks(list("abc"))], [3])
+        self.assertEqual([len(c) for c in mod._chunks(list("abcd"))], [4])
+        self.assertEqual([len(c) for c in mod._chunks(list(range(12)))], [4, 4, 4])
+        self.assertEqual([len(c) for c in mod._chunks(list(range(60)))], [10] * 6)
+        self.assertEqual(sum(mod._chunks(list(range(31))), []), list(range(31)))
 
     def test_display_batch_is_fixed_while_its_state_is_held_open(self):
         # Claude Code runs the display hook of the next batch while one is still rewriting.
