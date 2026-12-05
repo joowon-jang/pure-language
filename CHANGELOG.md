@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.7
+
+Hermes: `plugin.yaml` did not parse since 0.3.4 (a `: ` inside the unquoted `tool_reminder` description), so Hermes refused to install or update the plugin ("mapping values are not allowed here") and stayed on 0.3.3. The description is quoted, and a test checks that no plain value in `plugin.yaml` holds `: ` or ` #`.
+
 ## 0.3.6
 
 Codex on Windows: every hook failed ("hook failed" on each prompt, tool call and stop), so no rule was added and nothing was checked. Codex runs a hook command through PowerShell on Windows (pwsh 7, else Windows PowerShell 5.1), where the POSIX command could not work: `sh` is not on PATH outside Git Bash, `${CLAUDE_PLUGIN_ROOT}` is read as an empty PowerShell variable, `python3` / `python` are the Microsoft Store placeholders, and `||` is a syntax error in 5.1. The Codex hooks now carry `commandWindows`, which runs `hooks/run.cmd`: the same Python search as `run.sh` (`python3`, `python`, `py -3`, then python.org and uv folders), remembered in `python-path-win`; without Python it exits quietly (`{}` for Stop). Trust the hooks again in `/hooks` after updating.

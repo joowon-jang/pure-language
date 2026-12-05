@@ -1263,6 +1263,18 @@ class Regressions2(unittest.TestCase):
         self.assertEqual(S.load([], inline={"default_language": " KO "})["default_language"], "ko")
         self.assertEqual(S.load([], inline={"default_language": "   "})["default_language"], "en")
 
+    def test_plugin_yaml_plain_values_have_no_colon(self):
+        # A ": " inside an unquoted value is a YAML mapping error: Hermes refused to install
+        # 0.3.4 to 0.3.6 ("mapping values are not allowed here"). PyYAML is not a test
+        # dependency, so plain scalars are checked by hand; quote any value with ": " or " #".
+        with open(os.path.join(ROOT, "plugin.yaml"), encoding="utf-8") as fh:
+            for no, line in enumerate(fh, 1):
+                m = re.match(r"^\s*(?:- )?[A-Za-z_][\w-]*:\s+(.+?)\s*$", line)
+                if not m or m.group(1)[0] in "\"'[{|>&*!":
+                    continue
+                self.assertNotIn(": ", m.group(1), "plugin.yaml line %d needs quotes" % no)
+                self.assertNotIn(" #", m.group(1), "plugin.yaml line %d needs quotes" % no)
+
     def test_default_language_manifest_choices_and_descriptions(self):
         expected_codes = sorted(E._LANGS.keys())
         self.assertEqual(len(expected_codes), 54)
