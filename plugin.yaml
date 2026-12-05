@@ -40,7 +40,7 @@ config_schema:
     type: bool
     default: true
     label: Tool-result reminder
-    description: Remind the model of the answer language after tool results and show earlier off-language notes in the answer language
+    description: Remind the model of the answer language after tool results and show earlier off-language notes in the answer language (Claude Code / Codex: correct a progress note written in another language)
   mark:
     type: bool
     default: false

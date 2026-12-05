@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Claude Code / Codex: a progress note (the text before a tool call) written in another language now gets a one-line correction next to the tool result (`PostToolUse`, `hooks/run.py tool`). Notes drifted into English after the model read English tool output (`No Python here, so I'll make the edits with the Edit tool instead.` in a Korean turn), and with only `UserPromptSubmit` and `Stop` nothing reached the model until the turn ended. The note is read from the transcript (this turn only), nothing is added while notes stay in the answer language, and parallel tool calls report a note once. `tool_reminder: false` turns it off.
+Core engines (`engine/core.py`, `js/engine.mjs`): Claude Code's `<task-notification>` (a background command finished, delivered as a turn of its own and often absorbed mid-turn) is a host notice: its task ids and English summary chose Czech, then English, in the middle of a Korean session, and the plugin itself told the model to switch. The hook also keeps the user's turn for the `Stop` check instead of replacing it with the notice.
+Core engines: text Claude Code wraps in `<pasted_content id="…">` is pasted material, like `>` quotes: its languages are allowed but it does not decide the answer language. A Korean request above a pasted Korean design doc whose last line was `npm run typecheck, npm run lint, …` was answered in English.
+Claude Code / Codex: `hooks/run.sh` remembers the Python it found (`python-path` in the plugin data folder) and starts it directly next time: the search costs about 0.4 s on Windows (Store placeholders first), one Python about 0.1 s, which matters now that a hook runs after every tool call.
+
 ## 0.3.3
 
 Hermes (`__init__.py`): the `pure_language_rewrite` auxiliary slot now registers with `defaults={"reasoning_effort": "none"}` (retried without `defaults` on hosts that do not take it). Hermes sent the rewrite with no reasoning field, so a reasoning main model thought first: local Qwen3.8 at `xhigh` spent 77 s and 3,745 thinking tokens on one line, every rewrite hit the 15 s deadline, and leaks such as `안 Suchように` reached Discord unfixed. With reasoning off the same call returns in 1.7 s. A user-set `auxiliary.pure_language_rewrite.reasoning_effort` still wins.

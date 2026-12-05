@@ -400,7 +400,7 @@ _PART_CMD = [
 _ALLOW_ALL_RE = re.compile(r"외국어 허용|allow foreign", re.I)
 
 def _strip_noise(msg):
-    msg = strip_technical(_strip_code(msg))
+    msg = strip_technical(_strip_code(_strip_pastes(msg)))
     msg = re.sub(r"https?://\S+|\S+[\\/]\S+", " ", msg)
     return "\n".join(l for l in msg.splitlines() if not l.lstrip().startswith(">"))
 
@@ -497,7 +497,7 @@ def _instruction_language(msg):
     pasted foreign block followed by a question in another language works. `rest`
     is the remaining text (pasted / quoted material), used to allow those languages."""
     raw = [l for l in (msg or "").splitlines() if l.strip()]
-    tech = technical_lines(raw)
+    tech = technical_lines(raw) | _paste_lines(raw)
     prose = [i for i, l in enumerate(raw) if i not in tech and not l.lstrip().startswith(">")]
     for idx in reversed(prose[-3:]):
         line = raw[idx]
@@ -572,6 +572,35 @@ _HOST_FOOTER_RE = re.compile(r"^--- (?:Context Warnings|Attached Context) ---[ \
 # (gateway/run_inbound.py). The history holds the bot's own notices and other people's
 # messages, often in English: they decided the turn's languages instead of the user.
 _HOST_CHANNEL_RE = re.compile(r"^\[New message\][ \t]*\r?\n", re.M)
+# Claude Code delivers a finished background command as a turn of its own
+# ("<task-notification><task-id>…</task-id>…<summary>Background command … completed</summary>…").
+# Its ids and English summary decided the language (Czech, then English) mid-session.
+# One lazy scan per opening tag, to the closing tag or the end: linear.
+_HOST_XML_RE = re.compile(r"<task-notification>[\s\S]*?(?:</task-notification>|\Z)")
+# Claude Code wraps pasted text: '<pasted_content id="7bf9">' … '</pasted_content id="7bf9">'.
+# Pasted material, like "> " quotes: its languages are allowed, but it is not the user's
+# instruction and does not decide the answer language.
+_PASTE_OPEN_RE = re.compile(r"<pasted_content\b[^<>\n]{0,100}>")
+_PASTE_CLOSE_RE = re.compile(r"</pasted_content\b[^<>\n]{0,100}>")
+
+
+def _paste_lines(lines):
+    """Indexes of the lines inside pasted blocks, tags included (an unclosed paste runs to the end)."""
+    out, inside = set(), False
+    for i, line in enumerate(lines):
+        if not inside and _PASTE_OPEN_RE.search(line):
+            inside = True
+        if inside:
+            out.add(i)
+            if _PASTE_CLOSE_RE.search(line):
+                inside = False
+    return out
+
+
+def _strip_pastes(msg):
+    lines = msg.splitlines()
+    pasted = _paste_lines(lines)
+    return "\n".join(l for i, l in enumerate(lines) if i not in pasted) if pasted else msg
 
 
 def channel_context(msg):
@@ -588,7 +617,8 @@ def strip_host_notes(msg):
     channel = _HOST_CHANNEL_RE.search(msg)
     if channel:
         msg = msg[channel.end():]
-    if _HOST_TURN_RE.match(msg):
+    msg = _HOST_XML_RE.sub("", msg)
+    if not msg.strip() or _HOST_TURN_RE.match(msg):
         return ""   # the whole message is the host's (background job finished, nudges)
     footer = _HOST_FOOTER_RE.search(msg)
     if footer:

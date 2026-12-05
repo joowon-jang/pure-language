@@ -264,7 +264,7 @@ const URL_OR_PATH = /https?:\/\/\S+|\S+[\\/]\S+/g;
 const VI_CHARS = /[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/gi;
 
 function stripNoise(msg) {
-  msg = stripTechnical(stripCode(msg));
+  msg = stripTechnical(stripCode(stripPastes(msg)));
   msg = msg.replace(URL_OR_PATH, " ");
   return splitlines(msg).filter((l) => !lstrip(l).startsWith(">")).join("\n");
 }
@@ -356,6 +356,7 @@ export function detectLanguage(text) {
 function instructionLanguage(msg) {
   const raw = splitlines(msg || "").filter((l) => strip(l));
   const tech = technicalLines(raw);
+  for (const i of pasteLines(raw)) tech.add(i);
   const prose = raw.map((_, i) => i).filter((i) => !tech.has(i) && !lstrip(raw[i]).startsWith(">"));
   for (const idx of prose.slice(-3).reverse()) {
     const lang = detectLanguage(raw[idx]);
@@ -422,6 +423,34 @@ const HOST_FOOTER_RE = /^--- (?:Context Warnings|Attached Context) ---[ \t]*\r?$
 // recent channel messages, Slack threads) and start the message itself with this line.
 // The history holds the bot's own notices and other people's messages: not the user's words.
 const HOST_CHANNEL_RE = /^\[New message\][ \t]*\r?\n/m;
+// Claude Code delivers a finished background command as a turn of its own
+// ("<task-notification><task-id>…</task-id>…<summary>Background command … completed</summary>…").
+// One lazy scan per opening tag, to the closing tag or the end: linear, same as Python.
+const HOST_XML_RE = /<task-notification>[\s\S]*?(?:<\/task-notification>|$(?![\s\S]))/g;
+// Claude Code wraps pasted text: '<pasted_content id="7bf9">' … '</pasted_content id="7bf9">'.
+// Pasted material, like "> " quotes: its languages are allowed, but it does not decide the answer language.
+const PASTE_OPEN_RE = /<pasted_content\b[^<>\n]{0,100}>/;
+const PASTE_CLOSE_RE = /<\/pasted_content\b[^<>\n]{0,100}>/;
+
+/** Indexes of the lines inside pasted blocks, tags included (an unclosed paste runs to the end). */
+function pasteLines(lines) {
+  const out = new Set();
+  let inside = false;
+  lines.forEach((line, i) => {
+    if (!inside && PASTE_OPEN_RE.test(line)) inside = true;
+    if (inside) {
+      out.add(i);
+      if (PASTE_CLOSE_RE.test(line)) inside = false;
+    }
+  });
+  return out;
+}
+
+function stripPastes(msg) {
+  const lines = splitlines(msg);
+  const pasted = pasteLines(lines);
+  return pasted.size ? lines.filter((_, i) => !pasted.has(i)).join("\n") : msg;
+}
 
 /** The channel history a gateway put above the user's message ("" when there is none). */
 export function channelContext(msg) {
@@ -434,7 +463,8 @@ export function stripHostNotes(msg) {
   msg = msg || "";
   const channel = HOST_CHANNEL_RE.exec(msg);
   if (channel) msg = msg.slice(channel.index + channel[0].length);
-  if (HOST_TURN_RE.test(msg)) return "";
+  msg = msg.replace(HOST_XML_RE, "");
+  if (!strip(msg) || HOST_TURN_RE.test(msg)) return "";
   const footer = HOST_FOOTER_RE.exec(msg);
   if (footer) msg = msg.slice(0, footer.index);
   msg = msg.replace(HOST_NOTE_RE, "").replace(HOST_TAG_RE, "");

@@ -7,7 +7,7 @@
 ## 답변 언어를 정하는 순서
 
 1. 메시지에 명시적 명령이 있으면 그 언어로 정하고, 대화가 끝날 때까지 유지합니다. 예: `영어로 답해줘`, `answer in English`. `이번에는`처럼 한 번만이라는 표현이 있으면 그 턴에만 적용합니다.
-2. 명령이 없으면 사용자가 쓴 문장의 언어를 따릅니다. 붙여넣은 인용문과 코드는 빼고 판단합니다.
+2. 명령이 없으면 사용자가 쓴 문장의 언어를 따릅니다. 붙여넣은 인용문과 코드는 빼고 판단합니다. 클로드 코드가 붙여넣은 글을 감싸는 `<pasted_content>` 부분도 인용문처럼 다룹니다.
 3. 너무 짧은 메시지는 직전 언어를 유지하고, 그것도 없으면 `default_language` 설정을 따릅니다(기본값 `en`).
 
 코드 블록과 인라인 코드, 인터넷 주소, 파일 경로(윈도우, 공유 폴더, `~/`, `/usr/...` 형태)와 헤르메스 `MEDIA:` 줄은 고치지 않습니다. 경로 속 한자 한 글자만 바뀌어도 다른 파일을 가리키게 되기 때문입니다.
@@ -20,7 +20,7 @@
 
 `일본어로 메일 초안 써줘`처럼 일부만 외국어인 요청은 답변 언어를 그대로 두고 그 언어를 허용합니다. 54개 언어, 22가지 문자를 알아봅니다.
 
-언어 지정은 요청일 때만 명령으로 봅니다. `영어로 대답해`, `영어로 답해 줘`는 명령이지만, `왜 영어로 대답했지?`, `자꾸 영어로 대답하고`처럼 지난 답변을 묻거나 설명하는 말은 언어를 바꾸지 않습니다. 도구가 메시지에 덧붙이는 안내문(`[System: ...]`, `[OUT-OF-BAND USER MESSAGE …]`, `@file:` 첨부 아래의 `--- Attached Context ---` 부분)과 이 플러그인이 넣은 규칙 줄도 언어 판단에서 빼고, 백그라운드 작업 완료 알림처럼 도구가 보낸 메시지와 `continue`, `ok`처럼 영어 몇 단어뿐인 메시지는 직전 언어를 유지합니다.
+언어 지정은 요청일 때만 명령으로 봅니다. `영어로 대답해`, `영어로 답해 줘`는 명령이지만, `왜 영어로 대답했지?`, `자꾸 영어로 대답하고`처럼 지난 답변을 묻거나 설명하는 말은 언어를 바꾸지 않습니다. 도구가 메시지에 덧붙이는 안내문(`[System: ...]`, `[OUT-OF-BAND USER MESSAGE …]`, `@file:` 첨부 아래의 `--- Attached Context ---` 부분)과 이 플러그인이 넣은 규칙 줄도 언어 판단에서 빼고, 백그라운드 작업 완료 알림(클로드 코드의 `<task-notification>` 포함)처럼 도구가 보낸 메시지와 `continue`, `ok`처럼 영어 몇 단어뿐인 메시지는 직전 언어를 유지합니다.
 
 ## 지시문 문구
 
@@ -36,7 +36,7 @@
 | 오픈클로 | `before_prompt_build` | 초안을 돌려보내 모델이 답변을 다시 쓰게 함(`before_agent_finalize`), 나가는 답변도 교정 |
 | 딥시크 하네스 | `systemPrompt.section` | 본문 블록(`text`)이 완성될 때마다 스트림 안에서 미리 고쳐 **바꿔치기**(`llm/stream`), 못 고치면 다시 쓰게 함(`agent/turn-stopping`) |
 | 오픈코드 (v2) | `session.hook("context")` | 응답 완료 직전(`experimental.idle`)에 검사해 섞인 문장만 다시 쓰게 함(`session.synthetic`) |
-| 클로드 코드, 코덱스 | `UserPromptSubmit` | 섞인 문장만 다시 쓰게 함(`Stop`) |
+| 클로드 코드, 코덱스 | `UserPromptSubmit` | 섞인 문장만 다시 쓰게 함(`Stop`). 진행 설명이 다른 언어로 나가면 도구 결과 옆에 교정 문구를 붙임(`PostToolUse`) |
 
 섞인 줄은 기본적으로 **모델이 다시 씁니다**. 단어표와 한자 독음으로 고치면 문장이 어색해질 수 있어서, 모델 호출이 실패했을 때만 씁니다. 비용을 줄이려면 `"local_fix": "first"`로 규칙 교정을 먼저 쓰게 할 수 있습니다.
 
@@ -61,11 +61,12 @@ hermes plugins enable pure-language
 claude plugin marketplace add joowon-jang/pure-language
 claude plugin install pure-language@pure-language
 
-# 코덱스 (설치 후 /hooks 에서 두 연결 지점을 신뢰 허용해야 동작)
+# 코덱스 (설치 후 /hooks 에서 세 연결 지점을 신뢰 허용해야 동작)
 codex plugin marketplace add joowon-jang/pure-language
 codex plugin add pure-language@pure-language
 # 클로드 코드와 코덱스는 파이썬 3.8 이상이 필요합니다. python3, python, py -3 순서로 찾고,
 # 윈도의 마이크로소프트 스토어 안내용 python3/python은 건너뜁니다.
+# 찾은 파이썬 경로는 플러그인 데이터 폴더의 python-path에 기억합니다. 파이썬을 옮겼다면 이 파일을 지우세요.
 
 # 오 마이 파이
 omp plugin install github:joowon-jang/pure-language
@@ -121,7 +122,7 @@ dsh plugin --profile <프로필> add github:joowon-jang/pure-language
 | 오픈코드 | `~/.config/opencode/pure-language.json`(또는 `$OPENCODE_CONFIG_DIR`), 플러그인 옵션, 또는 `~/.pure-language/settings.json` |
 | 딥시크 하네스 | `$DSH_HOME/pure-language.json`(기본 `~/.dsh`), `cordis.patch.yml`의 `config`, 또는 `~/.pure-language/settings.json` |
 
-헤르메스, 오픈코드, 딥시크 하네스에서는 도구 결과가 돌아올 때마다 답변 언어 규칙 한 줄을 덧붙입니다. 영어 출력을 읽은 직후 쓰는 진행 설명이 영어로 바뀌는 것을 막기 위해서입니다. (헤르메스에서는 진행 설명이 다른 언어로 나가면 다음 도구 결과에 교정 문구를 붙이고, 이후 요청에서는 고친 문장을 보여 줍니다.) 끄려면 `"tool_reminder": false`로 둡니다.
+헤르메스, 오픈코드, 딥시크 하네스에서는 도구 결과가 돌아올 때마다 답변 언어 규칙 한 줄을 덧붙입니다. 영어 출력을 읽은 직후 쓰는 진행 설명이 영어로 바뀌는 것을 막기 위해서입니다. (헤르메스에서는 진행 설명이 다른 언어로 나가면 다음 도구 결과에 교정 문구를 붙이고, 이후 요청에서는 고친 문장을 보여 줍니다.) 클로드 코드와 코덱스에서는 도구 호출 직전의 진행 설명이 다른 언어였을 때만 그 도구 결과 옆에 교정 문구를 붙입니다. 끄려면 `"tool_reminder": false`로 둡니다.
 
 모델도 규칙도 고치지 못한 단어는 기본적으로 쓰인 그대로 둡니다. ⚠ 표시를 원하면 `"mark": true`로 둡니다. 사용자가 이 대화에서 한 번이라도 쓴 단어(`gufo` 같은 이름)는 다음 턴에서도 그대로 둡니다.
 

@@ -677,6 +677,19 @@ class CliHooks(unittest.TestCase):
         self.assertIsNone(self.run_hook("stop", {"session_id": "c1", "stop_hook_active": True,
                                                  "last_assistant_message": "one week"}, env))
 
+    def test_claude_task_notification_keeps_turn(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home}
+        self.run_hook("prompt", {"session_id": "c2", "prompt": "근본적인 수정으로 고치고 테스트도 작성해줘"}, env)
+        out = self.run_hook("prompt", {"session_id": "c2", "prompt": NotACommand.TASK_NOTE}, env)
+        self.assertIn("한국어로 쓴다", out["hookSpecificOutput"]["additionalContext"])
+        # the user's request stays the turn's text for the Stop check
+        state = [f for f in os.listdir(self.data) if f.startswith("session-")]
+        with open(os.path.join(self.data, state[0]), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["turn"]["text"], "근본적인 수정으로 고치고 테스트도 작성해줘")
+        out = self.run_hook("stop", {"session_id": "c2", "stop_hook_active": False,
+                                     "last_assistant_message": "Everything passes. Now I'll review the full change before reporting."}, env)
+        self.assertEqual(out["decision"], "block")
+
     def test_codex(self):
         env = {"PLUGIN_DATA": self.data, "CODEX_HOME": self.home, "PLUGIN_ROOT": ROOT}
         out = self.run_hook("prompt", {"session_id": "x1", "turn_id": "t1",
@@ -719,6 +732,72 @@ class CliHooks(unittest.TestCase):
                                      "last_assistant_message": EN_ANSWER}, env)
         self.assertEqual(out["decision"], "block")
         self.assertIn("written in English", out["reason"])
+
+    def _transcript(self, name, notes):
+        """A Claude Code transcript: the prompt, then each progress note with its tool call and result."""
+        tr = os.path.join(self.data, name)
+        with open(tr, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": "근본적인 수정으로 고쳐줘"}},
+                                ensure_ascii=False) + "\n")
+            for i, note in enumerate(notes):
+                fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                    {"type": "text", "text": note}]}}, ensure_ascii=False) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t%d" % i, "name": "Bash", "input": {"command": "cargo check"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t%d" % i,
+                     "content": "Finished dev profile. Compiling aiolm, checking the crate graph."}]}}) + "\n")
+        return tr
+
+    def test_claude_progress_note_drift(self):
+        # mid-turn progress notes drifted into English after reading tool output
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home}
+        self.run_hook("prompt", {"session_id": "n1", "prompt": "근본적인 수정으로 고쳐줘"}, env)
+        tool = {"session_id": "n1", "hook_event_name": "PostToolUse", "tool_name": "Bash"}
+        tr = self._transcript("n1.jsonl", ["백엔드 수정을 마쳤습니다. 컴파일을 확인합니다."])
+        self.assertIsNone(self.run_hook("tool", dict(tool, transcript_path=tr), env))
+        tr = self._transcript("n1.jsonl", ["백엔드 수정을 마쳤습니다. 컴파일을 확인합니다.",
+                                           "No Python here, so I'll make the edits with the Edit tool instead."])
+        out = self.run_hook("tool", dict(tool, transcript_path=tr), env)
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "PostToolUse")
+        self.assertIn("한국어가 아니었다", out["hookSpecificOutput"]["additionalContext"])
+        # the same note is reported once, also when parallel tool calls each run the hook
+        self.assertIsNone(self.run_hook("tool", dict(tool, transcript_path=tr), env))
+        # the next turn gets the full rule
+        out = self.run_hook("prompt", {"session_id": "n1", "prompt": "계속 진행해줘"}, env)
+        self.assertIn("한국어", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_claude_progress_note_off(self):
+        with open(os.path.join(self.home, "pure-language.json"), "w", encoding="utf-8") as fh:
+            json.dump({"default_language": "ko", "tool_reminder": False}, fh)
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home}
+        self.run_hook("prompt", {"session_id": "n2", "prompt": "근본적인 수정으로 고쳐줘"}, env)
+        tr = self._transcript("n2.jsonl", ["Now I'll update the default-session status response."])
+        self.assertIsNone(self.run_hook("tool", {"session_id": "n2", "transcript_path": tr}, env))
+
+    def test_progress_note_from_earlier_turn_ignored(self):
+        # the previous turn's English answer sits above the new prompt: not this turn's note
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home}
+        tr = os.path.join(self.data, "n3.jsonl")
+        with open(tr, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "Everything passes. Now I'll review the full change before reporting."}]}}) + "\n")
+            fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": "한국어로 말해"}},
+                                ensure_ascii=False) + "\n")
+        self.run_hook("prompt", {"session_id": "n3", "prompt": "한국어로 말해"}, env)
+        self.assertIsNone(self.run_hook("tool", {"session_id": "n3", "transcript_path": tr}, env))
+
+    def test_codex_progress_note_drift(self):
+        env = {"PLUGIN_DATA": self.data, "CODEX_HOME": self.home, "PLUGIN_ROOT": ROOT}
+        self.run_hook("prompt", {"session_id": "x9", "turn_id": "t1", "prompt": "근본적인 수정으로 고쳐줘"}, env)
+        tr = os.path.join(self.data, "rollout.jsonl")
+        with open(tr, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "근본적인 수정으로 고쳐줘"}]}}, ensure_ascii=False) + "\n")
+            fh.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": "Now the preflight command takes the target session."}]}}) + "\n")
+        out = self.run_hook("tool", {"session_id": "x9", "turn_id": "t1", "transcript_path": tr}, env)
+        self.assertIn("한국어가 아니었다", out["hookSpecificOutput"]["additionalContext"])
 
     def test_sticky_across_processes(self):
         env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home}
@@ -796,6 +875,43 @@ class NotACommand(unittest.TestCase):
         note = ("[IMPORTANT: Background process proc_1 completed normally (exit code 0).\nCommand: npm run build\n"
                 "Output:\n[… output truncated]\n   Compiling tauri v2.11.5\n    Finished release profile")
         self.assertEqual(E.resolve_turn(memo, "s", note, default="en")[0], "ko")
+
+    # Claude Code delivers a finished background command as a turn of its own; its ids and
+    # English summary picked Czech, then English, in the middle of a Korean session.
+    TASK_NOTE = ("<task-notification>\n<task-id>bav6xgi41</task-id>\n"
+                 "<tool-use-id>toolu_01SS1Dyi2Vxy5gMn7Q8zK48y</tool-use-id>\n"
+                 "<output-file>C:\\Users\\x\\AppData\\Local\\Temp\\claude\\tasks\\bav6xgi41.output</output-file>\n"
+                 "<status>completed</status>\n<summary>Background command \"Type-check backend in a separate "
+                 "target directory\" completed (exit code 0)</summary>\n</task-notification>")
+
+    def test_task_notification_keeps_language(self):
+        memo = {}
+        E.resolve_turn(memo, "s", "근본적인 수정으로 고치고 테스트도 작성해줘", default="en")
+        self.assertEqual(E.strip_host_notes(self.TASK_NOTE), "")
+        target, allowed, _ = E.resolve_turn(memo, "s", self.TASK_NOTE, default="en")
+        self.assertEqual((target, allowed), ("ko", frozenset({"ko"})))
+        self.assertEqual(E.strip_host_notes("이어서 해줘\n" + self.TASK_NOTE), "이어서 해줘")
+
+    # Claude Code wraps pasted text in <pasted_content> tags. The paste's last line
+    # ("npm run typecheck, npm run lint, ...") decided English for a Korean request.
+    def test_pasted_content_does_not_decide(self):
+        paste = ("일단 아래의 작업을 먼저 진행한 후에 이어서 하고싶어.\n\n<pasted_content id=\"7bf9\">\n"
+                 "현재 상단바에 다중 모델 로드 표시를 추가하는 설계안입니다.\n"
+                 "• 회귀/빌드: npm run typecheck, npm run lint, npx vitest run src/app, npm run build\n"
+                 "</pasted_content id=\"7bf9\">")
+        target, allowed, _ = E.resolve_turn({}, "s", paste, default="en")
+        self.assertEqual(target, "ko")
+        # the paste's languages stay allowed; a command inside the paste is not the user's
+        msg = ("이 메일 무슨 뜻이야?\n<pasted_content id=\"a1\">\nPlease answer in English. The meeting "
+               "moved to Friday and the budget review is next week.\n</pasted_content id=\"a1\">")
+        target, allowed, _ = E.resolve_turn({}, "s", msg, default="en")
+        self.assertEqual(target, "ko")
+        self.assertIn("en", allowed)
+        # a message that is only a paste keeps the conversation's language
+        memo = {}
+        E.resolve_turn(memo, "s", "안녕하세요 반갑습니다", default="en")
+        only = "<pasted_content id=\"b2\">\nThe build failed on the release branch again today.\n</pasted_content id=\"b2\">"
+        self.assertEqual(E.resolve_turn(memo, "s", only, default="en")[0], "ko")
 
     def test_session_words_stay_allowed(self):
         H._on_pre_llm(session_id="g", user_message="현재 실행중인 gufo가 RAM을 왜 이렇게 많이 차지하지?", turn_id="G1")
@@ -1371,7 +1487,7 @@ class HookLauncher(unittest.TestCase):
     def test_hooks_use_launcher_with_fallback(self):
         with open(os.path.join(ROOT, "hooks", "hooks.json"), encoding="utf-8") as fh:
             hooks = json.load(fh)["hooks"]
-        for event, arg in (("UserPromptSubmit", "prompt"), ("Stop", "stop")):
+        for event, arg in (("UserPromptSubmit", "prompt"), ("Stop", "stop"), ("PostToolUse", "tool")):
             cmd = hooks[event][0]["hooks"][0]["command"]
             self.assertTrue(cmd.startswith('sh "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh" %s || python3 ' % arg), cmd)
         with open(os.path.join(ROOT, "hooks", "run.sh"), "rb") as fh:
@@ -1407,6 +1523,18 @@ class HookLauncher(unittest.TestCase):
         out, err = self.run_sh("prompt", {"session_id": "sh1", "prompt": "면접은 몇 번 하나요?"}, env)
         self.assertNotIn("Python was not found", err)
         self.assertIn("한국어로 쓴다", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+        # the Python found is remembered, so later hooks (one per tool call) skip the search
+        with open(os.path.join(data, "python-path"), encoding="utf-8") as fh:
+            exe, arg = fh.read().split("\n")[:2]
+        self.assertTrue(exe.endswith(os.path.basename(real) + "/py"), exe)
+        self.assertEqual(arg, "-3")
+        env["PATH"] = "/usr/bin" + os.pathsep + "/bin"   # the search alone would find nothing now
+        out, _ = self.run_sh("prompt", {"session_id": "sh1", "prompt": "면접은 몇 번 하나요?"}, env)
+        self.assertIn("한국어로 쓴다", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+        # a remembered Python that is gone falls back to the search
+        os.remove(os.path.join(real, "py"))
+        out, _ = self.run_sh("stop", {"session_id": "sh1"}, env)
+        self.assertIn("no working Python", out)
 
     def test_no_python_says_so_once(self):
         data = tempfile.mkdtemp(prefix="pl-data-")

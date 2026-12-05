@@ -42,7 +42,7 @@ earlier replies and do not. Notices and wrapper tags the host adds to your
 message (`[System: ...]`, `[OUT-OF-BAND USER MESSAGE …]`, the `--- Attached Context ---` block
 below an `@file:` reference) and the plugin's own
 rule line are ignored; a message that is only a host notice (a background job
-finished) keeps the previous language, and so does a message of a few English
+finished, including Claude Code's `<task-notification>`) keeps the previous language, and so does a message of a few English
 words (`continue`, `ok`).
 
 ## What counts as a leak
@@ -109,7 +109,7 @@ Code and Codex ask the model to repeat the reply in the right language.
 | OpenClaw | `before_prompt_build` | the draft is rejected and the model writes the whole reply again (`before_agent_finalize` → revise); outgoing replies are cleaned too (`reply_payload_sending`, `message_sending`) |
 | DeepSeek Harness | `systemPrompt.section` | `text` blocks are cleaned or **rewritten in-stream** before display and storage (`llm/stream`, when `stream_buffer` is on); unfixable leaks steer one correction (`agent/turn-stopping`) |
 | OpenCode (v2) | `session.hook("context")` | the finished reply is checked on `experimental.idle` and the model is asked to restate the leaked sentences (`session.synthetic`) |
-| Claude Code / Codex | `UserPromptSubmit` | the model is asked to restate the affected sentences (`Stop`) |
+| Claude Code / Codex | `UserPromptSubmit` | the model is asked to restate the affected sentences (`Stop`); a progress note in another language gets a correction next to the tool result (`PostToolUse`) |
 
 By default every leaking line is **rewritten by a model**. Word tables and Hanja
 readings can read awkwardly (Japanese `書類選考` read as Korean sounds gives a
@@ -166,11 +166,13 @@ codex plugin add pure-language@pure-language
 ```
 
 Codex does not run plugin hooks until you trust them: open `/hooks` in the CLI
-(or **Settings › Hooks** in the desktop app) and trust both `pure-language`
+(or **Settings › Hooks** in the desktop app) and trust the three `pure-language`
 hooks. The Claude Code and Codex hooks start `hooks/run.sh`, which runs the first
 working Python 3.8+ among `python3`, `python` and `py -3`, then the usual Windows
 install folders (python.org, uv). The Microsoft Store placeholders for `python3` and
 `python` are skipped, so they no longer fail every hook with "Python was not found".
+The Python found is remembered in the plugin data folder (`python-path`), so later
+hooks skip the search; delete that file after moving Python.
 With no Python at all, Claude Code shows one notice and the checks stay off. Where
 there is no `sh`, the hooks fall back to `python3`, then `python`.
 
@@ -264,7 +266,7 @@ Optional JSON file; every key is optional.
 | `stop_action` | `rewrite` | Claude Code / Codex: `rewrite` asks for a short correction, `off` only injects the guard |
 | `stop_min_hits` | `1` | Claude Code / Codex / OpenClaw / Pi / OpenCode / DeepSeek Harness: distinct leaked words needed before asking the model for a correction (an extra turn). Raise it to save cost; fewer only tighten the rule for the next turn. A reply in the wrong language always triggers it |
 | `mark` | `false` | Put ⚠ after a leak that neither the model nor the rules could fix (default: leave it as written) |
-| `tool_reminder` | `true` | Hermes / OpenCode / DeepSeek Harness: add the one-line rule after each tool result, so progress notes written after reading (usually English) tool output stay in the answer language. English output in an English turn is left alone. On Hermes, when a progress note comes out in another language (or earlier notes in the conversation did), the next tool result says so explicitly, and later requests show the model that note in the answer language (`llm_request` middleware) so it does not copy it |
+| `tool_reminder` | `true` | Claude Code / Codex: after a tool call whose progress note was in another language, add a one-line correction next to the tool result (nothing while notes stay in the answer language). Hermes / OpenCode / DeepSeek Harness: add the one-line rule after each tool result, so progress notes written after reading (usually English) tool output stay in the answer language. English output in an English turn is left alone. On Hermes, when a progress note comes out in another language (or earlier notes in the conversation did), the next tool result says so explicitly, and later requests show the model that note in the answer language (`llm_request` middleware) so it does not copy it |
 | `stream_buffer` | `true` | DeepSeek Harness: buffer each `text` block inside `llm/stream` so leaking lines are cleaned/rewritten before display and storage (`false` streams raw text deltas immediately and relies on `agent/turn-stopping` restatement) |
 | `local_fix` | `fallback` | `fallback`: the model rewrites every leaking line, word tables and Hanja readings only when it cannot. `first`: rules first, the model only for what they cannot fix (cheaper, can read awkwardly) |
 | `rewrite_model` | (empty) | Oh My Pi / Pi / DeepSeek Harness: model for rewrites as `provider/id` (default: Oh My Pi's `@smol` role, then the session/active model). OpenClaw: model ref for `api.runtime.llm.complete`; choosing one needs `plugins.entries.pure-language.llm.allowModelOverride: true` |
@@ -328,14 +330,16 @@ The plugin is built to add as few tokens as possible:
   changed.
 * **Prompt additions.** A one-line rule is added to your message each turn, and
   in Hermes, OpenCode and DeepSeek Harness also attached to tool results (about 40–100 characters;
-  `tool_reminder: false` turns the latter off).
+  `tool_reminder: false` turns the latter off). Claude Code / Codex add a one-line correction
+  after a tool call only when the progress note before it was in another language.
 * **Network.** None of its own. The only network use is the model call above,
   made by the host with the host's own credentials. The plugin never reads
   credential files.
 * **Local files.** Claude Code / Codex keep a small per-session state file
   (target language, allowed languages, the words of your last message) in the
   plugin data directory, or `~/.pure-language/` when the host gives none; files
-  idle for 7 days are deleted. Hermes, OpenClaw, Pi, Oh My Pi, OpenCode and DeepSeek Harness keep this in memory only. The optional
+  idle for 7 days are deleted, as are the empty markers that keep a progress-note correction
+  from being sent twice; `python-path` holds the Python the hooks run. Hermes, OpenClaw, Pi, Oh My Pi, OpenCode and DeepSeek Harness keep this in memory only. The optional
   log is described above.
 * No telemetry, no background processes, no shell commands.
 

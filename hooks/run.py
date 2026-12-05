@@ -4,6 +4,8 @@
     run.py prompt   UserPromptSubmit: pick the turn language, inject the guard
     run.py stop     Stop: check the finished answer; if other languages leaked in,
                     ask the model to restate only those sentences
+    run.py tool     PostToolUse: a progress note in another language gets a correction
+                    next to the tool result
 
 Neither host can replace an answer in place, so the Stop step adds a short
 correction instead. Standard library only; never fails the host (always exit 0).
@@ -66,7 +68,7 @@ def _save(session, data):
     cutoff = time.time() - 7 * 86400
     for name in os.listdir(_data_dir()):
         p = os.path.join(_data_dir(), name)
-        if name.startswith("session-"):
+        if name.startswith(("session-", "note-")):
             try:
                 if os.path.getmtime(p) < cutoff:
                     os.remove(p)
@@ -87,12 +89,19 @@ def on_prompt(data, codex):
     memo = {"sticky": st.get("sticky", {}), "last": st.get("last", {})}
     target, allowed, skip = E.resolve_turn(memo, session, msg, default=cfg["default_language"])
     clean_msg = E.strip_host_notes(msg)
-    words = list(dict.fromkeys([*st.get("user_words", []), *(w.lower() for w in re.findall(r"[A-Za-z]{2,}", clean_msg))]))[:2000]
-    st.update(sticky=memo["sticky"], last=memo["last"], user_words=words, turn={
-        "target": target, "allowed": sorted(allowed), "skip": skip, "text": clean_msg[:4000],
-        "user": words,
-        "user_cjk": sorted(set(E._CJK_RE.findall(clean_msg)) | set(E._HANGUL_RUN.findall(clean_msg)))[:400],
-    })
+    st.update(sticky=memo["sticky"], last=memo["last"])
+    # A host-only message (Claude Code's background-job notice, absorbed mid-turn) is not
+    # a new request: keep the user's turn so the Stop check still sees what they asked.
+    if clean_msg or not st.get("turn"):
+        words = list(dict.fromkeys([*st.get("user_words", []),
+                                    *(w.lower() for w in re.findall(r"[A-Za-z]{2,}", clean_msg))]))[:2000]
+        st.update(user_words=words, turn={
+            "target": target, "allowed": sorted(allowed), "skip": skip, "text": clean_msg[:4000],
+            "user": words,
+            "user_cjk": sorted(set(E._CJK_RE.findall(clean_msg)) | set(E._HANGUL_RUN.findall(clean_msg)))[:400],
+        })
+    else:
+        target, skip = st["turn"]["target"], st["turn"].get("skip", False)
     full = bool(st.pop("leaked", False))
     _save(session, st)
     if not skip:
@@ -151,31 +160,110 @@ def _find_tool(node, out):
             _find_tool(x, out)
 
 
-def _turn_tool_output(path, prompt, limit=300_000):
-    """Tool / command output since the user's last prompt, from the host transcript
-    (Claude Code and Codex both write JSON lines). Best effort: any error -> ""."""
+def _turn_lines(path, prompt, tail=4_000_000, strict=False):
+    """Transcript lines (JSON) since the user's last prompt; Claude Code and Codex both
+    write JSON lines. Best effort: any error -> []. With ``strict``, [] when the prompt is
+    not found (the lines would hold earlier turns)."""
     if not path or not os.path.isfile(path):
-        return ""
+        return []
     try:
         with open(path, "rb") as fh:
-            fh.seek(max(0, os.path.getsize(path) - 4_000_000))
+            fh.seek(max(0, os.path.getsize(path) - tail))
             lines = fh.read().decode("utf-8", "replace").splitlines()
     except OSError:
-        return ""
-    start = 0
+        return []
     key = (prompt or "").strip()[:200]
     if key:
         for i in range(len(lines) - 1, -1, -1):
             if key in lines[i] or json.dumps(key, ensure_ascii=False)[1:-1] in lines[i]:
-                start = i
-                break
+                return lines[i:]
+    return [] if strict else lines
+
+
+def _turn_tool_output(path, prompt, limit=300_000):
+    """Tool / command output since the user's last prompt, from the host transcript."""
     out = []
-    for line in lines[start:]:
+    for line in _turn_lines(path, prompt):
         try:
             _find_tool(json.loads(line), out)
         except ValueError:
             continue
     return "\n".join(out)[-limit:]
+
+
+def _assistant_text(node, out):
+    """Text the model wrote, in Claude Code ({"role": "assistant", "content": [{"type": "text"}]})
+    and Codex ({"role": "assistant", "content": [{"type": "output_text"}]}) transcript lines."""
+    if isinstance(node, list):
+        for x in node:
+            _assistant_text(x, out)
+    elif isinstance(node, dict):
+        if node.get("type") in _TOOL_TYPES:
+            return
+        if node.get("role") == "assistant":
+            content = node.get("content")
+            if isinstance(content, str):
+                out.append(content)
+            elif isinstance(content, list):
+                out.extend(b["text"] for b in content if isinstance(b, dict)
+                           and b.get("type") in ("text", "output_text") and isinstance(b.get("text"), str))
+            return
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                _assistant_text(v, out)
+
+
+def _last_note(path, prompt):
+    """The newest text the model wrote in this turn (the progress note before the tool call)."""
+    for line in reversed(_turn_lines(path, prompt, tail=1_000_000, strict=True)):
+        if '"assistant"' not in line:
+            continue
+        try:
+            texts = []
+            _assistant_text(json.loads(line), texts)
+        except ValueError:
+            continue
+        text = "\n".join(t for t in texts if t.strip()).strip()
+        if text:
+            return text
+    return ""
+
+
+def _claim(session, note):
+    """True for the first hook to report this note: parallel tool calls each run the hook."""
+    key = hashlib.sha1(("%s\0%s" % (session, note)).encode("utf-8")).hexdigest()[:16]
+    try:
+        os.close(os.open(os.path.join(_data_dir(), "note-%s" % key), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        return True
+    except FileExistsError:
+        return False
+
+
+def on_tool(data, codex):
+    """PostToolUse: a progress note (the text before a tool call) in another language gets a
+    correction next to the tool result. Notes drift after reading tool output, usually English,
+    and the turn's rule sits far above by then. Only a wrong note costs tokens: nothing is
+    added while notes stay in the answer language."""
+    cfg, _ = _settings(codex)
+    if not cfg["tool_reminder"]:
+        return
+    session = data.get("session_id") or "default"
+    turn = _load(session).get("turn") or {}
+    if not turn or turn.get("skip"):
+        return
+    note = _last_note(data.get("transcript_path"), turn.get("text", ""))
+    target = turn["target"]
+    if not note or not E.note_off_language(note, target, frozenset(turn.get("allowed") or [target])):
+        return
+    if not _claim(session, note):
+        return
+    st = _load(session)
+    st["leaked"] = True    # the next turn gets the full rule
+    _save(session, st)
+    if cfg["log"]:
+        _, base = _settings(codex)
+        E.write_log(os.path.join(base, "pure-language.log"), session, [("[%s] note" % target, "", note[:60])])
+    _emit({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": E.note_feedback(target)}})
 
 
 def on_stop(data, codex):
@@ -222,6 +310,8 @@ def main():
             on_prompt(data, codex)
         elif event == "stop":
             on_stop(data, codex)
+        elif event == "tool":
+            on_tool(data, codex)
     except Exception as exc:  # never break the host
         sys.stderr.write("pure-language: %s\n" % exc)
         if event == "stop" and codex:

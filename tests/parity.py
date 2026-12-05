@@ -92,6 +92,15 @@ MSGS = [
 MSGS.append(["[Context around the replied-to message]\n[hermes [bot]] Hermes is shutting down, your current task "
              "will be interrupted. When it is back online, send any message and I'll try again.\n\n[New message]\n등록 2",
              "그거 다시 해줘"])
+# Claude Code: a background job's notice mid-turn, and pasted text in <pasted_content> tags
+MSGS.append(["근본적인 수정으로 고치고 테스트도 작성해줘",
+             "<task-notification>\n<task-id>bav6xgi41</task-id>\n<tool-use-id>toolu_01SS1Dyi2Vxy5gMn7Q8zK48y</tool-use-id>\n"
+             "<status>completed</status>\n<summary>Background command \"Type-check backend\" completed (exit code 0)</summary>\n"
+             "</task-notification>",
+             "일단 아래의 작업을 먼저 진행해줘.\n\n<pasted_content id=\"7bf9\">\n현재 상단바 설계안입니다.\n"
+             "• 회귀/빌드: npm run typecheck, npm run lint, npx vitest run src/app, npm run build\n</pasted_content id=\"7bf9\">",
+             "<pasted_content id=\"b2\">\nPlease answer in English. The build failed on the release branch again.\n"
+             "</pasted_content id=\"b2\">"])
 TEXTS.append("참고: 방금 등록이 한 번 막혔어 — 캘린더库里 의존 패키지를 크론 실행 환경이 못 찾았거든. "
              "스크립트에 경로를 박아서 다시는 안 Suchように 고쳐놨으니 다음부터는 그냥 등록돼.")
 
