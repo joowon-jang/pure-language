@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.8
 
 Settings: `default_language` is normalized to one of the 54 codes. A regional code (`ko-KR`, `pt_BR`), a language name (`Korean`, `한국어`, `日本語`) or a common alias (`jp`, `kr`, `iw`, `nb`) is read as its code; anything else falls back to `en`. An unknown value such as `ko-KR` used to become the target as written, so a reply in Korean was taken for a reply in the wrong language.
 Pi / Oh My Pi / OpenClaw / OpenCode / DeepSeek Harness: model rewrites pause for 2 minutes after two failures in a row (an error, a timeout or a reply that is not the expected JSON), as in Hermes and Claude Code. One failure used to pause rewrites in every session for 10 minutes.
