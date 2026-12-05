@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.5
 
 Claude Code: leaking lines are now rewritten before they are shown (`MessageDisplay`, `hooks/run.py display`), answers and progress notes alike, instead of a correction turn after the answer. Claude Code cannot change an answer once shown, so the `Stop` correction repeated the sentence under a heading ("표현 정정") and the reply read twice. Clean lines pass at once; a leaking line goes to a small model through the user's own `claude` (`claude -p --model haiku`, no tools, no settings so no hooks, no saved session; `rewrite_model` picks another) and is shown fixed, with the word tables as the fallback (two failures in a row pause model calls for 2 minutes). A batch inside an open code block stays code. The transcript keeps the original, so the next turn gets the full rule. `Stop` asks for no correction once the session shows answers this way (it waits for a running rewrite); Codex and Claude Code without `MessageDisplay` keep the correction turn.
 Claude Code: the rewrite instructions add that a tool or command name goes after a short description, in parentheses and backticks (`Rust 정적 검사(`clippy`)`), as the turn rule already asks; the model otherwise kept `clippy` as a name and the line stayed unfixed.
