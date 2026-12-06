@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.10
+
+All hosts: Orca's notice ("You have 1 orchestration message. Run `orca orchestration check …`."), which Orca types into the terminal as a prompt, no longer decides the answer language. Alone in a message it is the host's, like Claude Code's `<task-notification>`; after the user's text it is dropped. It set English five times in one Korean session, and Stop then asked for the Korean answer again in English.
+All hosts with a model rewrite: a sentence wholly in another language inside an answer in the target is sent to the model too (unless it is quoted word for word from this turn's tool output or the user's message). Its words are not leaks one by one, so it was never sent: an English answer quoting Korean UI text was no longer taken for an English answer, and after the first sentence of a line the rest stayed English. A rewrite that leaves a sentence in another language is not accepted, and the sentence is sent once more marked whole.
+
 ## 0.3.9
 
 Claude Code: the rule is also said once when a session starts, resumes, is cleared or compacted (`SessionStart`, `hooks/run.py session`), naming the moments replies drifted into another language: right after reading tool output, logs, documents or code in another language, after writing code, comments or commit messages in another language, after a subagent reports in another language, and when earlier messages in the conversation were in another language. The per-turn rule only corrected a drifted note afterwards. The note is in the language this session last used, else a `default_language` the user set; with neither it names no language and points at the per-turn rule. Codex keeps its hooks as they were.

@@ -101,6 +101,17 @@ MSGS.append(["근본적인 수정으로 고치고 테스트도 작성해줘",
              "• 회귀/빌드: npm run typecheck, npm run lint, npx vitest run src/app, npm run build\n</pasted_content id=\"7bf9\">",
              "<pasted_content id=\"b2\">\nPlease answer in English. The build failed on the release branch again.\n"
              "</pasted_content id=\"b2\">"])
+# Orca types its own notice into the terminal as a prompt, alone or after the user's text
+MSGS.append(["실제 앱에서 확인해줘.",
+             "\nYou have 1 orchestration message. Run `orca orchestration check --run run_ec6fcb6bc2d8 "
+             "--terminal term_92d4a778-55e6-4d4d-b688-e76b6dc5d54a`.",
+             "결과 정리해줘\nYou have 2 orchestration messages. Run `orca orchestration check --run r1 --terminal t1`."])
+# Claude Code: an answer that drifted into English though it quotes Korean UI text; the
+# whole-English sentences after the first were never sent to the model
+TEXTS.append("검토 결과입니다.\n- **Two notifications for one failure.** In scenario 2, two notifications with the same "
+             "message appeared: \"확인이 필요한 문제가 있습니다\" (\"There is a problem that needs checking\"). "
+             "The settings-save error and the API server screen's own error both seem to land in the notification list. "
+             "My change did not add the second one.\nMy change did not add the second notification at all.")
 TEXTS.append("참고: 방금 등록이 한 번 막혔어 — 캘린더库里 의존 패키지를 크론 실행 환경이 못 찾았거든. "
              "스크립트에 경로를 박아서 다시는 안 Suchように 고쳐놨으니 다음부터는 그냥 등록돼.")
 

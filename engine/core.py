@@ -600,6 +600,10 @@ _HOST_CHANNEL_RE = re.compile(r"^\[New message\][ \t]*\r?\n", re.M)
 # Its ids and English summary decided the language (Czech, then English) mid-session.
 # One lazy scan per opening tag, to the closing tag or the end: linear.
 _HOST_XML_RE = re.compile(r"<task-notification>[\s\S]*?(?:</task-notification>|\Z)")
+# Orca (an agent workspace app) types its own notice into the terminal as a prompt:
+# "You have 1 orchestration message. Run `orca orchestration check --run … --terminal …`."
+# English and alone in the message, it set the answer language to English mid-session.
+_HOST_ORCA_RE = re.compile(r"^[ \t]*You have \d+ orchestration messages?\. Run `orca orchestration [^`\r\n]{0,300}`\.?[ \t]*\r?$", re.M)
 # Claude Code wraps pasted text: '<pasted_content id="7bf9">' … '</pasted_content id="7bf9">'.
 # Pasted material, like "> " quotes: its languages are allowed, but it is not the user's
 # instruction and does not decide the answer language.
@@ -651,7 +655,7 @@ def strip_host_notes(msg):
     channel = _HOST_CHANNEL_RE.search(msg)
     if channel:
         msg = msg[channel.end():]
-    msg = _HOST_XML_RE.sub("", msg)
+    msg = _HOST_ORCA_RE.sub("", _HOST_XML_RE.sub("", msg))
     if not msg.strip() or _HOST_TURN_RE.match(msg):
         return ""   # the whole message is the host's (background job finished, nudges)
     footer = _HOST_FOOTER_RE.search(msg)
@@ -1489,7 +1493,17 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
     user_cjk = set(user_cjk)
     kw = dict(target=target, allowed=allowed, user_text=user_text, context=context)
     model_all = bool(rewrite and rewriter is not None and not local_first)
-    needs = (lambda r: r.unresolved or any(h[0] != "cjk-gloss" for h in r.hits)) if model_all else (lambda r: r.unresolved)
+
+    def foreign(s):
+        # A sentence wholly in another language inside an answer in the target: its words
+        # are not leaks one by one (that is how quotes and names look), so it was never
+        # sent, and a drifted sentence stayed as written. Material of this turn (tool
+        # output, the user's message) quoted word for word is left alone.
+        s = s.strip()
+        return bool(s) and s not in context and wrong_language(s, target, allowed, min_letters=12) is not None
+
+    base_needs = (lambda r: r.unresolved or any(h[0] != "cjk-gloss" for h in r.hits)) if model_all else (lambda r: r.unresolved)
+    needs = (lambda r, s="": base_needs(r) or foreign(s)) if model_all else (lambda r, s="": base_needs(r))
     hits, pending, split_parts = pre_hits, [], {}
     for i in range(0, len(parts), 2):
         lines = parts[i].split("\n")
@@ -1502,7 +1516,7 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
             body = line[:-1] if cr else line
             r = _clean_line(body, exempt, user_cjk, final=not rewrite, **kw)
             hits.extend(r.hits)
-            if needs(r):
+            if needs(r, body):
                 pending.append((i, j, body, cr))
             lines[j] = r.text + cr
         split_parts[i] = lines
@@ -1515,7 +1529,7 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
             units = []
             if len(orig) > 80 and not orig.lstrip().startswith("|"):
                 for a, b in _sentences(orig):
-                    if needs(_clean_line(orig[a:b], exempt, user_cjk, final=False, **kw)):
+                    if needs(_clean_line(orig[a:b], exempt, user_cjk, final=False, **kw), orig[a:b]):
                         units.append((a, b))
             plans.append(units or [(0, len(orig))])
         todo = [orig[a:b] for (_, _, orig, _), units in zip(pending, plans) for a, b in units]
@@ -1539,9 +1553,13 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
             g = _REWRITE_CACHE.get(ck(o))
             g = (g if whole else (g or "").strip()) if g and g.strip() else None
             if g is not None and g != o and not any(
-                    h[0].endswith("mark") for h in _clean_line(g, exempt, user_cjk, final=True, **kw).hits):
+                    h[0].endswith("mark") for h in _clean_line(g, exempt, user_cjk, final=True, **kw).hits) \
+                    and not (model_all and half(g)):    # half translated: a sentence still another language
                 return g
             return None
+
+        def half(g):
+            return any(foreign(g[a:b]) for a, b in _sentences(g))
 
         # A small model often returns a short line unchanged ("안 Suchように" came back as sent,
         # alone, every time). Send those once more with the leaked words marked, which it does
@@ -1555,6 +1573,8 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
                         continue
                     left = [h[1] for h in _clean_line(o, exempt, user_cjk, final=True, **kw).hits
                             if h[0].endswith("mark") and h[1] and h[1] in o]
+                    if model_all and foreign(o):
+                        left = [o.strip()]            # a sentence in another language: all of it
                     if left and MARK_OPEN not in o and MARK_CLOSE not in o:
                         m = _mark_words(o, left)
                         if ck(m) not in _REWRITE_CACHE:   # tried before: do not ask again

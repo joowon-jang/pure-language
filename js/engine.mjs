@@ -447,6 +447,10 @@ const HOST_CHANNEL_RE = /^\[New message\][ \t]*\r?\n/m;
 // ("<task-notification><task-id>…</task-id>…<summary>Background command … completed</summary>…").
 // One lazy scan per opening tag, to the closing tag or the end: linear, same as Python.
 const HOST_XML_RE = /<task-notification>[\s\S]*?(?:<\/task-notification>|$(?![\s\S]))/g;
+// Orca (an agent workspace app) types its own notice into the terminal as a prompt:
+// "You have 1 orchestration message. Run `orca orchestration check --run … --terminal …`."
+// English and alone in the message, it set the answer language to English mid-session.
+const HOST_ORCA_RE = /^[ \t]*You have \d+ orchestration messages?\. Run `orca orchestration [^`\r\n]{0,300}`\.?[ \t]*\r?$/gm;
 // Claude Code wraps pasted text: '<pasted_content id="7bf9">' … '</pasted_content id="7bf9">'.
 // Pasted material, like "> " quotes: its languages are allowed, but it does not decide the answer language.
 const PASTE_OPEN_RE = /<pasted_content\b[^<>\n]{0,100}>/;
@@ -483,7 +487,7 @@ export function stripHostNotes(msg) {
   msg = msg || "";
   const channel = HOST_CHANNEL_RE.exec(msg);
   if (channel) msg = msg.slice(channel.index + channel[0].length);
-  msg = msg.replace(HOST_XML_RE, "");
+  msg = msg.replace(HOST_XML_RE, "").replace(HOST_ORCA_RE, "");
   if (!strip(msg) || HOST_TURN_RE.test(msg)) return "";
   const footer = HOST_FOOTER_RE.exec(msg);
   if (footer) msg = msg.slice(0, footer.index);
@@ -1239,7 +1243,7 @@ function firstPass(text, o, final, needs = (r) => r.unresolved) {
       const body = cr ? line.slice(0, -1) : line;
       const r = cleanLine(body, exempt, o.userCjk, final, kw);
       hits.push(...r.hits);
-      if (needs(r)) pending.push([i, j, body, cr]);
+      if (needs(r, body)) pending.push([i, j, body, cr]);
       lines[j] = r.text + cr;
     });
     splitParts.set(i, lines);
@@ -1270,7 +1274,16 @@ export async function clean(text, opts = {}) {
   // With a rewriter every leaking line goes to the model; word tables and Hanja readings
   // can read awkwardly, so they are only the fallback (opts.localFirst restores rules first).
   const modelAll = Boolean(rewrite && rewriter && !o.localFirst);
-  const needs = modelAll ? (r) => r.unresolved || r.hits.some((h) => h[0] !== "cjk-gloss") : (r) => r.unresolved;
+  // A sentence wholly in another language inside an answer in the target: its words are
+  // not leaks one by one (that is how quotes and names look), so it was never sent, and a
+  // drifted sentence stayed as written. Material of this turn quoted word for word is left alone.
+  const foreign = (s) => {
+    s = strip(s);
+    return Boolean(s) && !o.context.includes(s) && wrongLanguage(s, o.target, o.allowed, 12) !== null;
+  };
+  const half = (g) => sentences(g).some(([a, b]) => foreign(g.slice(a, b)));
+  const baseNeeds = modelAll ? (r) => r.unresolved || r.hits.some((h) => h[0] !== "cjk-gloss") : (r) => r.unresolved;
+  const needs = modelAll ? (r, s = "") => baseNeeds(r) || foreign(s) : (r) => baseNeeds(r);
   const st = firstPass(text, o, !rewrite, needs);
   const { kw, exempt, hits, pending, splitParts } = st;
   if (pending.length) {
@@ -1280,7 +1293,7 @@ export async function clean(text, opts = {}) {
       const units = [];
       if (cpLen(orig) > 80 && !lstrip(orig).startsWith("|")) {
         for (const [a, b] of sentences(orig)) {
-          if (needs(cleanLine(orig.slice(a, b), exempt, o.userCjk, false, kw))) units.push([a, b]);
+          if (needs(cleanLine(orig.slice(a, b), exempt, o.userCjk, false, kw), orig.slice(a, b))) units.push([a, b]);
         }
       }
       return units.length ? units : [[0, orig.length]];
@@ -1312,7 +1325,8 @@ export async function clean(text, opts = {}) {
     const accepted = (u, whole) => {
       let gl = REWRITE_CACHE.get(ck(u));
       gl = gl && strip(gl) ? (whole ? gl : strip(gl)) : null;
-      if (gl !== null && gl !== u && !cleanLine(gl, exempt, o.userCjk, true, kw).hits.some((h) => h[0].endsWith("mark"))) return gl;
+      if (gl !== null && gl !== u && !cleanLine(gl, exempt, o.userCjk, true, kw).hits.some((h) => h[0].endsWith("mark"))
+          && !(modelAll && half(gl))) return gl;   // half translated: a sentence still another language
       return null;
     };
     // A small model often returns a short line unchanged; send those once more with the
@@ -1323,8 +1337,9 @@ export async function clean(text, opts = {}) {
         for (const [a, b] of plans[k]) {
           const u = orig.slice(a, b);
           if (again.has(u) || accepted(u, a === 0 && b === orig.length) !== null) continue;
-          const left = cleanLine(u, exempt, o.userCjk, true, kw).hits
+          let left = cleanLine(u, exempt, o.userCjk, true, kw).hits
             .filter((h) => h[0].endsWith("mark") && h[1] && u.includes(h[1])).map((h) => h[1]);
+          if (modelAll && foreign(u)) left = [strip(u)]; // a sentence in another language: all of it
           if (left.length && !u.includes(MARK_OPEN) && !u.includes(MARK_CLOSE)) {
             const m = markWords(u, left);
             if (!REWRITE_CACHE.has(ck(m))) again.set(u, m); // tried before: do not ask again

@@ -1209,6 +1209,67 @@ class NotACommand(unittest.TestCase):
         self.assertEqual((target, allowed), ("ko", frozenset({"ko"})))
         self.assertEqual(E.strip_host_notes("이어서 해줘\n" + self.TASK_NOTE), "이어서 해줘")
 
+    # Orca types its own notice into the terminal as a prompt; it set English five times in
+    # one Korean session, and Stop then asked for the Korean answer again in English.
+    ORCA_NOTE = ("\nYou have 1 orchestration message. Run `orca orchestration check --run run_ec6fcb6bc2d8 "
+                 "--terminal term_92d4a778-55e6-4d4d-b688-e76b6dc5d54a`.")
+
+    def test_orca_notice_keeps_language(self):
+        memo = {}
+        E.resolve_turn(memo, "s", "실제 앱에서 확인해줘.", default="en")
+        self.assertEqual(E.strip_host_notes(self.ORCA_NOTE), "")
+        target, allowed, _ = E.resolve_turn(memo, "s", self.ORCA_NOTE, default="en")
+        self.assertEqual((target, allowed), ("ko", frozenset({"ko"})))
+        self.assertEqual(E.strip_host_notes("결과 정리해줘" + self.ORCA_NOTE), "결과 정리해줘")
+        # the user's own English sentence about it is still theirs
+        self.assertEqual(E.strip_host_notes("You have 1 orchestration message, what is it?"),
+                         "You have 1 orchestration message, what is it?")
+
+    # A Korean-target answer that drifted into English but quotes Korean UI text: only the
+    # first (mixed) sentence was sent; the whole-English sentences after it stayed as written.
+    DRIFTED = ("- **Two notifications.** In scenario 2, two notifications appeared: \"확인이 필요한 문제가 있습니다\". "
+               "The settings-save error and the API server screen's own error both land in the list. "
+               "My change did not add the second one.")
+
+    def test_sentence_wholly_in_another_language_is_sent(self):
+        sent = []
+
+        def rw(lines, *a):
+            sent.extend(lines)
+            return ["모두 한국어로 옮긴 문장입니다." if l.startswith(("The ", "My ")) else l for l in lines]
+        E._REWRITE_CACHE.clear()
+        out, _ = E.clean(self.DRIFTED, target="ko", allowed=frozenset({"ko"}), rewriter=rw, retry_within=20)
+        self.assertIn("The settings-save error and the API server screen's own error both land in the list.", sent)
+        self.assertIn("My change did not add the second one.", sent)
+        self.assertNotIn("settings-save", out)
+        self.assertNotIn("My change", out)
+        # quoted word for word from this turn's tool output: left alone
+        E._REWRITE_CACHE.clear()
+        sent.clear()
+        E.clean("결과입니다.\nThe settings-save error and the API server screen's own error both land in the list.",
+                target="ko", allowed=frozenset({"ko"}), rewriter=rw,
+                context="The settings-save error and the API server screen's own error both land in the list.")
+        self.assertEqual(sent, [])
+
+    def test_half_translated_sentence_is_sent_again(self):
+        calls = []
+
+        def rw(lines, *a):
+            calls.append(list(lines))
+            if len(calls) == 1:     # the model translates only half
+                return ["앞부분만 옮겼습니다. The rest stays in English here." for _ in lines]
+            return ["다시 옮긴 문장입니다." for _ in lines]
+        E._REWRITE_CACHE.clear()
+        out, _ = E.clean("결과입니다.\nMy change did not add the second notification at all.",
+                         target="ko", allowed=frozenset({"ko"}), rewriter=rw, retry_within=20)
+        self.assertEqual(len(calls), 2)
+        self.assertIn(E.MARK_OPEN, calls[1][0])
+        self.assertEqual(out, "결과입니다.\n다시 옮긴 문장입니다.")
+        # without a model nothing changes: a whole English line is not a leak word by word
+        E._REWRITE_CACHE.clear()
+        line = "결과입니다.\nMy change did not add the second notification at all."
+        self.assertEqual(E.clean(line, target="ko", allowed=frozenset({"ko"}), rewrite=False)[0], line)
+
     # Claude Code wraps pasted text in <pasted_content> tags. The paste's last line
     # ("npm run typecheck, npm run lint, ...") decided English for a Korean request.
     def test_pasted_content_does_not_decide(self):
