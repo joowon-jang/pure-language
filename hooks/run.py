@@ -321,27 +321,42 @@ def on_tool(data, codex):
     """PostToolUse: a progress note (the text before a tool call) in another language gets a
     correction next to the tool result. Notes drift after reading tool output, usually English,
     and the turn's rule sits far above by then. Only a wrong note costs tokens: nothing is
-    added while notes stay in the answer language."""
-    cfg, _ = _settings(codex)
-    if not cfg["tool_reminder"]:
-        return
+    added while notes stay in the answer language.
+
+    When ``artifact_check`` is ``log`` or ``warn``, edited files are also checked for mixed
+    scripts (audit log only, or with a non-forcing advisory next to the tool result)."""
+    cfg, base = _settings(codex)
     session = data.get("session_id") or "default"
-    turn = _load(session).get("turn") or {}
-    if not turn or turn.get("skip"):
-        return
-    note = _last_note(data.get("transcript_path"), turn.get("text", ""))
-    target = turn["target"]
-    if not note or not E.note_off_language(note, target, frozenset(turn.get("allowed") or [target])):
-        return
-    if not _claim(session, note):
-        return
     st = _load(session)
-    st["leaked"] = True    # the next turn gets the full rule
-    _save(session, st)
-    if cfg["log"]:
-        _, base = _settings(codex)
-        E.write_log(os.path.join(base, "pure-language.log"), session, [("[%s] note" % target, "", note[:60])])
-    _emit({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": E.note_feedback(target)}})
+    turn = st.get("turn") or {}
+    contexts = []
+    if cfg["tool_reminder"] and turn and not turn.get("skip"):
+        note = _last_note(data.get("transcript_path"), turn.get("text", ""))
+        target = turn["target"]
+        if note and E.note_off_language(note, target, frozenset(turn.get("allowed") or [target])):
+            if _claim(session, note):
+                st["leaked"] = True    # the next turn gets the full rule
+                _save(session, st)
+                if cfg["log"]:
+                    E.write_log(os.path.join(base, "pure-language.log"), session, [("[%s] note" % target, "", note[:60])])
+                contexts.append(E.note_feedback(target))
+    if cfg["artifact_check"] != "off" and not turn.get("skip"):
+        edits = E.extract_artifact_edits(data.get("tool_name") or "", data.get("tool_input"))
+        req = E.requested_languages(turn.get("text", "")) if turn else frozenset()
+        target = turn.get("target") or cfg["default_language"]
+        for path, new_text, old_text in edits:
+            ahits = E.check_artifact(new_text, old_text=old_text, path=path, allowed=req)
+            if not ahits:
+                continue
+            if cfg["artifact_check"] == "log" or cfg["log"]:
+                E.write_log(os.path.join(base, "pure-language.log"), session,
+                            [("[%s] %s" % (path or "artifact", h[0]), h[1], h[2]) for h in ahits])
+            if cfg["artifact_check"] == "warn":
+                msg = E.artifact_feedback(ahits, path=path, target=target)
+                if msg:
+                    contexts.append(msg)
+    if contexts:
+        _emit({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n\n".join(contexts)}})
 
 
 def on_stop(data, codex):

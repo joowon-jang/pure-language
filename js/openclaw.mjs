@@ -14,7 +14,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import * as E from "./engine.mjs";
 import { loadSettings } from "./settings.mjs";
-import { Turns, toolText, makeRewriter, cleanAnswer, feedback, worthAsking, engineOpts, unresolvedHits, debug } from "./common.mjs";
+import { Turns, toolText, checkToolArtifacts, makeRewriter, cleanAnswer, feedback, worthAsking, engineOpts, unresolvedHits, debug } from "./common.mjs";
 
 const stateDir = () => process.env.OPENCLAW_STATE_DIR || join(homedir(), ".openclaw");
 const keyOf = (ctx, event) => event?.sessionKey || ctx?.sessionKey || ctx?.sessionId || "default";
@@ -103,7 +103,10 @@ export default {
     });
 
     api.on("after_tool_call", (event, ctx) => {
-      turns.addTool(keyOf(ctx, event), toolText([event.result, event.output, event.content]).join("\n"));
+      const key = keyOf(ctx, event);
+      turns.addTool(key, toolText([event.result, event.output, event.content]).join("\n"));
+      checkToolArtifacts(event?.toolName || event?.name, event?.params ?? event?.input ?? event?.args ?? event?.arguments,
+        turns.get(key), cfg, { sessionId: key, logPath: join(stateDir(), "pure-language.log") });
     });
 
     api.on("before_agent_finalize", async (event, ctx) => {

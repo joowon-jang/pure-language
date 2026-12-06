@@ -248,18 +248,49 @@ def _on_pre_llm(session_id="", user_message="", turn_id=None, **kwargs):
 
 
 def _on_post_tool(tool_name="", result=None, session_id="", turn_id=None, **kwargs):
-    """Remember this turn's tool output so quoting it word for word is not a leak."""
-    if result is None:
-        return None
-    text = result if isinstance(result, str) else str(result)
+    """Remember this turn's tool output so quoting it word for word is not a leak,
+    and optionally inspect edited files when ``artifact_check`` is enabled."""
     key = ("turn", turn_id) if turn_id else ("session", session_id or "default")
-    with _LOCK:
-        buf = _TOOLS.get(key, "")
-        if len(buf) < _TOOL_MAX:
-            _TOOLS[key] = (buf + "\n" + text)[:_TOOL_MAX]
-        if len(_TOOLS) > 50:
-            for k in list(_TOOLS)[:-25]:
-                _TOOLS.pop(k, None)
+    if result is not None:
+        text = result if isinstance(result, str) else str(result)
+        with _LOCK:
+            buf = _TOOLS.get(key, "")
+            if len(buf) < _TOOL_MAX:
+                _TOOLS[key] = (buf + "\n" + text)[:_TOOL_MAX]
+            if len(_TOOLS) > 50:
+                for k in list(_TOOLS)[:-25]:
+                    _TOOLS.pop(k, None)
+    mode = _CFG["artifact_check"]
+    if mode != "off":
+        tool_input = (kwargs.get("tool_input") or kwargs.get("args")
+                      or kwargs.get("arguments") or kwargs.get("params"))
+        if tool_input is not None:
+            default_lang = _CFG["default_language"]
+            do_log = _CFG["log"]
+            with _LOCK:
+                st = _peek_state_locked(session_id, turn_id)
+                skip = bool(st and st["skip"])
+                st_text = st["text"] if st else ""
+                target = st["target"] if st else default_lang
+            if not skip:
+                req = E.requested_languages(st_text) if st_text else frozenset()
+                edits = E.extract_artifact_edits(tool_name or "", tool_input)
+                notes = []
+                for path, new_text, old_text in edits:
+                    ahits = E.check_artifact(new_text, old_text=old_text, path=path, allowed=req)
+                    if not ahits:
+                        continue
+                    if mode == "log" or do_log:
+                        log_file = _log_path() or os.path.join(_hermes_home(), "logs", "pure-language.log")
+                        E.write_log(log_file, session_id,
+                                    [("[%s] %s" % (path or "artifact", h[0]), h[1], h[2]) for h in ahits])
+                    if mode == "warn":
+                        msg = E.artifact_feedback(ahits, path=path, target=target)
+                        if msg:
+                            notes.append(msg)
+                if notes and st is not None:
+                    with _LOCK:
+                        st.setdefault("artifact_notes", []).extend(notes)
     return None
 
 
@@ -364,19 +395,22 @@ def _on_interim_transform(text="", session_id="", turn_id="", **kwargs):
 
 
 def _on_tool_result(tool_name="", result=None, session_id="", turn_id=None, **kwargs):
-    """Remind the model of the answer language right after each tool result.
+    """Remind the model of the answer language right after each tool result, and
+    deliver any pending artifact advisories from ``_on_post_tool``.
 
     Progress notes between tool calls are written right after the model reads tool output
     (usually English), which is when it drifts; the turn's guard sits far above by then."""
-    if not _CFG["tool_reminder"] or not isinstance(result, str) or not result.strip():
+    if not isinstance(result, str) or not result.strip():
         return None
+    remind = _CFG["tool_reminder"]
     with _LOCK:
         st = _peek_state_locked(session_id, turn_id)
-        if not st or st["skip"]:
-            return None
+        artifact_notes = st.pop("artifact_notes", []) if st else []
+        if not remind or not st or st["skip"]:
+            return None if not artifact_notes else result.rstrip() + "\n\n" + "\n\n".join(artifact_notes)
         target = st["target"]
         if target == "en" and not _OTHER_SCRIPT_RE.search(result):
-            return None   # English output in an English turn needs no reminder
+            return None if not artifact_notes else result.rstrip() + "\n\n" + "\n\n".join(artifact_notes)
         st_text = st["text"]
         if st.pop("note_fix", False):
             st["note_told"] = True
@@ -392,7 +426,8 @@ def _on_tool_result(tool_name="", result=None, session_id="", turn_id=None, **kw
         rule = E.note_feedback(target, earlier=True)
     else:
         rule = E.guard_for(target, frozenset({target} | E.requested_languages(st_text)), full=False)
-    return result if not rule else result.rstrip() + "\n\n" + rule
+    parts = [p for p in (*artifact_notes, rule) if p]
+    return result if not parts else result.rstrip() + "\n\n" + "\n\n".join(parts)
 
 
 # ------------------------------------------------- progress notes the model sees again

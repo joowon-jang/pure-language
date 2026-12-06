@@ -16,6 +16,9 @@
 //   wrongLanguage(text, target, allowed) -> code | null
 //   userTokens(message) -> { userWords, userCjk }
 //   rewriteInstructions / rewriteMaxTokens / numberLines / parseRewrite / REWRITE_SCHEMA
+//   checkArtifact(newText, opts) -> hits
+//   extractArtifactEdits(toolName, toolInput) -> [[path, newText, oldText], ...]
+//   artifactFeedback(hits, path, target) -> string
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -1477,4 +1480,558 @@ export function resolveTurn(memo, sessionId, msg, def = "en") {
     if (keys.length > 200) for (const k of keys.slice(0, -100)) delete d[k];
   }
   return { target, allowed, skip };
+}
+
+// ------------------------------------------------------------ artifact check
+const HANGUL_SYL_RUN = /[\uAC00-\uD7A3]+/;
+const LATIN_WORD_ART_RE = /[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]{2,}/g;
+const LATIN_CH_ART_RE = /[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]/g;
+const HAS_LETTER_RE = /[\p{L}]/u;
+const PAREN_GLOSS_RE = /[(（]([^()（）\r\n]{1,60})[)）]/g;
+const ART_QUOTE_RE = /"([^"\r\n]{1,80})"|(?<![A-Za-z0-9_])'([^'\r\n]{1,80})'(?![A-Za-z0-9_])|“([^”\r\n]{1,80})”|‘([^’\r\n]{1,80})’|「([^」\r\n]{1,80})」|『([^』\r\n]{1,80})』/g;
+const ARROW_SEP_RE = /\s*(?:→|↔|<->|->|=>)\s*/;
+const MD_SEP_ROW_RE = /^\|?[\s:|-]+\|?$/;
+const SENT_BREAK_ART_RE = /(?:[.!?]\s|[。！？])/;
+const HASH_PRAGMA_RE = /^#+\s*(?:-\*-|coding[:=]|noqa\b|type:\s|pragma:|pylint:|fmt:|isort:|ruff:)/i;
+const CODE_SKIP_LINE_RE = /^\s*(?:import\b|from\s+\S+\s+import\b|export\s+.*\s+from\b|#include\b|using\b|package\b)|\b(?:re\.compile|new\s+RegExp)\s*\(/;
+const TEMPLATE_INTERP_RE = /\$\{[^{}\r\n]*\}/g;
+
+const LOCK_FILES = set([
+  "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "cargo.lock", "uv.lock",
+  "poetry.lock", "composer.lock", "gemfile.lock", "bun.lock", "bun.lockb",
+]);
+const DOC_EXTS = set([".md", ".markdown", ".mdx", ".txt", ".rst", ".adoc", ".org"]);
+const CODE_C_EXTS = set([
+  ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".rs", ".go", ".java", ".kt", ".kts",
+  ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".cs", ".swift", ".scala",
+  ".css", ".scss", ".less", ".jsonc", ".dart", ".zig", ".v", ".groovy", ".gradle",
+]);
+const CODE_HASH_EXTS = set([
+  ".py", ".pyi", ".ipynb", ".rb", ".sh", ".bash", ".zsh", ".ps1", ".psm1",
+  ".yaml", ".yml", ".toml", ".r", ".pl", ".pm", ".fish", ".mk", ".cmake",
+]);
+const CODE_HASH_NAMES = set(["dockerfile", "makefile", "rakefile", "gemfile", "justfile"]);
+const CODE_DASH_EXTS = set([".sql", ".lua", ".hs", ".elm", ".ada", ".vhdl"]);
+const CODE_HTML_EXTS = set([".html", ".htm", ".xml", ".xhtml", ".vue", ".svelte"]);
+
+const ART_IGNORE_TOOLS = set([
+  "read", "read_file", "grep", "glob", "ls", "find", "bash", "shell", "terminal",
+  "exec_command", "web_fetch", "search_web",
+]);
+const ART_EDIT_TOOLS = set([
+  "write", "edit", "multiedit", "multi_edit", "notebookedit", "notebook_edit",
+  "write_file", "edit_file", "create_file", "replace_file_content", "multi_replace_file_content",
+  "apply_patch", "patch", "str_replace", "str_replace_editor", "insert_edit_into_file",
+]);
+
+function artifactMode(path) {
+  const p = (path || "").trim().replace(/\\/g, "/");
+  if (!p) return "doc";
+  const base = p.split("/").pop().toLowerCase();
+  if (base.endsWith(".min.js") || base.endsWith(".min.css") || base.endsWith(".min.mjs") ||
+      base.endsWith(".map") || LOCK_FILES.has(base)) return null;
+  const dot = base.lastIndexOf(".");
+  const ext = dot >= 0 ? base.slice(dot) : "";
+  if (DOC_EXTS.has(ext)) return "doc";
+  if (CODE_C_EXTS.has(ext)) return "code-c";
+  if (CODE_HASH_EXTS.has(ext) || CODE_HASH_NAMES.has(base)) return "code-hash";
+  if (ext === ".php") return "code-php";
+  if (CODE_DASH_EXTS.has(ext)) return "code-dash";
+  if (CODE_HTML_EXTS.has(ext)) return "code-html";
+  if (ext === ".json") return "code-json";
+  return null;
+}
+
+function artifactNonLatinTokens(text) {
+  const tokens = new Set();
+  for (const m of findAll(HANGUL_SYL_RUN, text)) tokens.add(m[0]);
+  for (const m of findAll(KANA_RUN, text)) tokens.add(m[0]);
+  for (const m of findAll(HAN_RUN, text)) tokens.add(m[0]);
+  for (const [s, rx] of Object.entries(SCRIPT_RE)) {
+    for (const m of findAll(rx, text)) {
+      if (s !== "greek" || cpLen(m[0]) >= 3) tokens.add(m[0]);
+    }
+  }
+  return tokens;
+}
+
+function stripFrontmatter(text) {
+  const lines = text.split("\n");
+  if (!lines.length) return text;
+  const first = lines[0].endsWith("\r") ? lines[0].slice(0, -1) : lines[0];
+  if (first !== "---") return text;
+  for (let i = 1; i < lines.length; i++) {
+    const cur = lines[i].endsWith("\r") ? lines[i].slice(0, -1) : lines[i];
+    if (cur === "---") return "\n".repeat(i + 1) + lines.slice(i + 1).join("\n");
+  }
+  return text;
+}
+
+function scanSegmentMixed(seg, allowed) {
+  if (!seg || !strip(seg)) return [];
+  const koRuns = findAll(HANGUL_SYL_RUN, seg);
+  const kanaRuns = findAll(KANA_RUN, seg);
+  const hanRuns = findAll(HAN_RUN, seg);
+  const otherRuns = {};
+  for (const [s, rx] of Object.entries(SCRIPT_RE)) {
+    const ms = findAll(rx, seg).filter((m) => s !== "greek" || cpLen(m[0]) >= 3);
+    if (ms.length) otherRuns[s] = ms;
+  }
+  const sumLen = (ms) => ms.reduce((n, m) => n + m[0].length, 0);
+  const koN = sumLen(koRuns);
+  const kanaN = sumLen(kanaRuns);
+  const hanN = sumLen(hanRuns);
+  const otherN = Object.fromEntries(Object.keys(SCRIPT_RANGES).map((s) => [s, sumLen(otherRuns[s] || [])]));
+  const topOther = argmax(otherN);
+  const topOtherN = otherN[topOther];
+  const latinCnt = findAll(LATIN_CH_ART_RE, seg).length;
+  const latinWords = findAll(LATIN_WORD_ART_RE, seg);
+  const nonLatinN = koN + kanaN + hanN + Object.values(otherN).reduce((a, b) => a + b, 0);
+
+  let dom = null;
+  if ((kanaN >= 2 && kanaN * 3 >= hanN && kanaN >= koN && kanaN * 2 >= topOtherN) ||
+      (kanaN >= 1 && hanN >= 2 && koN === 0 && topOtherN === 0)) {
+    dom = "ja";
+  } else if (koN >= 2 && koN >= hanN && koN * 2 >= topOtherN) {
+    dom = "ko";
+  } else if (hanN >= 2 && hanN * 3 >= topOtherN && !(latinCnt >= 24 && latinWords.length >= 4 && hanN * 4 < latinCnt)) {
+    dom = "zh";
+  } else if (topOtherN >= 3 && !(latinCnt >= 24 && latinWords.length >= 4 && topOtherN * 4 < latinCnt)) {
+    dom = topOther;
+  } else if (latinCnt >= 16 && latinWords.length >= 4 && nonLatinN > 0 && nonLatinN * 4 < latinCnt) {
+    dom = "latin";
+  }
+  if (!dom) return [];
+
+  const glued = (a, b, domRx) => {
+    const before = a > 0 ? seg[a - 1] : "";
+    const after = b < seg.length ? seg[b] : "";
+    return Boolean((before && domRx.test(before)) || (after && domRx.test(after)));
+  };
+  const scriptOk = (s) => [...allowed].some((l) => LANG_SCRIPT[l] === s);
+  const hasJaOrZh = allowed.has("ja") || allowed.has("zh");
+  const hits = [];
+  const addMatch = (m) => {
+    const a = m.index;
+    const b = a + m[0].length;
+    hits.push([a, b, m[0], strip(seg.slice(Math.max(0, a - 20), b + 20))]);
+  };
+
+  if (dom === "ko") {
+    for (const m of kanaRuns) {
+      if (!(allowed.has("ja") && !glued(m.index, m.index + m[0].length, HANGUL_CH))) addMatch(m);
+    }
+    for (const m of hanRuns) {
+      if (hasJaOrZh) {
+        if (glued(m.index, m.index + m[0].length, HANGUL_CH) || (!allowed.has("zh") && hasZh(m[0]))) addMatch(m);
+      } else addMatch(m);
+    }
+    for (const [s, ms] of Object.entries(otherRuns)) {
+      for (const m of ms) {
+        if (!(scriptOk(s) && !glued(m.index, m.index + m[0].length, HANGUL_CH))) addMatch(m);
+      }
+    }
+  } else if (dom === "ja") {
+    for (const m of koRuns) {
+      if (!(allowed.has("ko") && !glued(m.index, m.index + m[0].length, KANA_RE))) addMatch(m);
+    }
+    if (!allowed.has("zh") && JA_HAN.size) {
+      for (const m of hanRuns) {
+        if ([...m[0]].some((ch) => !JA_HAN.has(ch))) addMatch(m);
+      }
+    }
+    for (const [s, ms] of Object.entries(otherRuns)) {
+      for (const m of ms) {
+        if (!(scriptOk(s) && !glued(m.index, m.index + m[0].length, KANA_RE))) addMatch(m);
+      }
+    }
+  } else if (dom === "zh") {
+    for (const m of koRuns) {
+      if (!(allowed.has("ko") && !glued(m.index, m.index + m[0].length, HAN_RUN))) addMatch(m);
+    }
+    for (const m of kanaRuns) {
+      if (!(allowed.has("ja") && !glued(m.index, m.index + m[0].length, HAN_RUN))) addMatch(m);
+    }
+    for (const [s, ms] of Object.entries(otherRuns)) {
+      for (const m of ms) {
+        if (!(scriptOk(s) && !glued(m.index, m.index + m[0].length, HAN_RUN))) addMatch(m);
+      }
+    }
+  } else if (dom in SCRIPT_RANGES) {
+    const domRx = SCRIPT_RE[dom];
+    for (const m of koRuns) {
+      if (!(allowed.has("ko") && !glued(m.index, m.index + m[0].length, domRx))) addMatch(m);
+    }
+    for (const m of kanaRuns) {
+      if (!(allowed.has("ja") && !glued(m.index, m.index + m[0].length, domRx))) addMatch(m);
+    }
+    for (const m of hanRuns) {
+      if (!(hasJaOrZh && !glued(m.index, m.index + m[0].length, domRx))) addMatch(m);
+    }
+    for (const [s, ms] of Object.entries(otherRuns)) {
+      if (s === dom) continue;
+      for (const m of ms) {
+        if (!(scriptOk(s) && !glued(m.index, m.index + m[0].length, domRx))) addMatch(m);
+      }
+    }
+  } else if (dom === "latin") {
+    for (const m of koRuns) if (!allowed.has("ko")) addMatch(m);
+    for (const m of kanaRuns) if (!allowed.has("ja")) addMatch(m);
+    for (const m of hanRuns) if (!hasJaOrZh) addMatch(m);
+    for (const [s, ms] of Object.entries(otherRuns)) {
+      if (!scriptOk(s)) for (const m of ms) addMatch(m);
+    }
+  }
+
+  hits.sort((x, y) => x[0] - y[0]);
+  return hits;
+}
+
+function maskArtifactUnit(unit, allowed, allowQuotes) {
+  const spans = mergeSpans([
+    ...findAll(INLINE_CODE, unit).map((m) => [m.index, m.index + m[0].length]),
+    ...pathSpans(unit),
+    ...mdLinkDests(unit),
+  ]);
+  let u = unit;
+  if (spans.length) {
+    const parts = [];
+    let pos = 0;
+    for (const [a, b] of spans) {
+      parts.push(unit.slice(pos, a), " ".repeat(cpLen(unit.slice(a, b))));
+      pos = b;
+    }
+    parts.push(unit.slice(pos));
+    u = parts.join("");
+  }
+  const blankIfPure = (m0, inner) =>
+    inner && HAS_LETTER_RE.test(inner) && !scanSegmentMixed(inner, allowed).length ? " ".repeat(m0.length) : m0;
+  u = u.replace(PAREN_GLOSS_RE, (m0, inner) => (SENT_BREAK_ART_RE.test(inner) ? m0 : blankIfPure(m0, inner)));
+  if (allowQuotes) {
+    u = u.replace(ART_QUOTE_RE, (m0, ...groups) => {
+      const inner = groups.slice(0, 6).find((v) => v !== undefined) || "";
+      return blankIfPure(m0, inner);
+    });
+  }
+  return u;
+}
+
+function extractCodeStrings(line, mode) {
+  const out = [];
+  const n = line.length;
+  let i = 0;
+  const allowSingle = mode !== "code-json";
+  const allowBacktick = mode === "code-c" || mode === "code-php";
+  const allowTriple = mode === "code-hash";
+  while (i < n) {
+    const ch = line[i];
+    if (((mode === "code-c" || mode === "code-php") && (line.startsWith("//", i) || line.startsWith("/*", i))) ||
+        ((mode === "code-hash" || mode === "code-php") && ch === "#") ||
+        (mode === "code-dash" && line.startsWith("--", i))) {
+      break;
+    }
+    if (allowTriple && (line.startsWith('"""', i) || line.startsWith("'''", i))) {
+      const q3 = line.slice(i, i + 3);
+      const end = line.indexOf(q3, i + 3);
+      if (end < 0) break;
+      out.push(line.slice(i + 3, end));
+      i = end + 3;
+      continue;
+    }
+    if (ch === '"' || (ch === "'" && allowSingle && (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1]))) ||
+        (ch === "`" && allowBacktick)) {
+      const q = ch;
+      let j = i + 1;
+      let closed = false;
+      while (j < n) {
+        const c = line[j];
+        if (c === "\\" && j + 1 < n) {
+          j += 2;
+          continue;
+        }
+        if (c === q) {
+          closed = true;
+          break;
+        }
+        j++;
+      }
+      if (!closed) {
+        i++;
+        continue;
+      }
+      let val = line.slice(i + 1, j);
+      if (q === "`") val = val.replace(TEMPLATE_INTERP_RE, " ");
+      out.push(val);
+      i = j + 1;
+      continue;
+    }
+    i++;
+  }
+  return out;
+}
+
+function splitMdTableCells(line) {
+  const kept = [];
+  const masked = line.replace(INLINE_CODE, (m0) => {
+    kept.push(m0);
+    return String.fromCharCode(0xe200 + kept.length - 1);
+  });
+  return masked.split(/(?<!\\)\|/).map((cell) => {
+    kept.forEach((piece, k) => {
+      cell = cell.split(String.fromCharCode(0xe200 + k)).join(piece);
+    });
+    return cell;
+  }).filter((cell) => strip(cell));
+}
+
+/**
+ * Find suspected intra-unit mixed-script leaks in edited/written file text.
+ * Never mutates files; returns up to 20 deduplicated [kind, token, snippet] hits.
+ */
+export function checkArtifact(newText, opts = {}) {
+  if (typeof newText !== "string" || !strip(newText)) return [];
+  const path = opts.path ?? "";
+  const mode = artifactMode(path);
+  if (!mode) return [];
+  const allowed = new Set(opts.allowed || []);
+  const oldText = typeof opts.oldText === "string" ? opts.oldText : "";
+  const oldLines = new Set(splitlines(oldText).map((l) => strip(l)).filter(Boolean));
+  const oldTokens = oldText ? artifactNonLatinTokens(oldText) : new Set();
+
+  const hits = [];
+  const seen = new Set();
+
+  const scanUnit = (unit, kind, allowQuotes) => {
+    if (hits.length >= 20 || !unit || !strip(unit)) return;
+    const masked = maskArtifactUnit(unit, allowed, allowQuotes);
+    for (const seg of masked.split(ARROW_SEP_RE)) {
+      if (!seg || !strip(seg)) continue;
+      for (const [, , tok, snippet] of scanSegmentMixed(seg, allowed)) {
+        if (oldText && (oldTokens.has(tok) || oldText.includes(tok))) continue;
+        const key = `${kind}\u0000${tok}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          hits.push([kind, tok, snippet]);
+          if (hits.length >= 20) return;
+        }
+      }
+    }
+  };
+
+  const scanSentences = (text, kind, allowQuotes) => {
+    for (const [a, b] of sentences(text)) {
+      scanUnit(text.slice(a, b), kind, allowQuotes);
+      if (hits.length >= 20) return;
+    }
+  };
+
+  if (mode === "doc") {
+    const body = stripFrontmatter(newText);
+    const parts = splitCodeBlocks(body);
+    for (let idx = 0; idx < parts.length; idx += 2) {
+      const lines = splitlines(parts[idx]);
+      const tech = technicalLines(lines);
+      for (let j = 0; j < lines.length; j++) {
+        if (tech.has(j)) continue;
+        const line = lines[j];
+        const s = strip(line);
+        if (!s || oldLines.has(s)) continue;
+        if (s.includes("|") && (s.startsWith("|") || s.split("|").length - 1 >= 2) && !MD_SEP_ROW_RE.test(s)) {
+          for (const cell of splitMdTableCells(line)) {
+            scanUnit(cell, "artifact-doc", true);
+            if (hits.length >= 20) return hits;
+          }
+        } else {
+          scanSentences(line, "artifact-doc", true);
+          if (hits.length >= 20) return hits;
+        }
+      }
+    }
+    return hits;
+  }
+
+  let inBlock = null;
+  for (const line of splitlines(newText)) {
+    const s = strip(line);
+    const oldSkip = !s || oldLines.has(s);
+    let commentBody = null;
+    if (inBlock === "c") {
+      const end = s.indexOf("*/");
+      if (end >= 0) {
+        commentBody = s.slice(0, end).replace(/^[*\t ]+/, "");
+        inBlock = null;
+      } else {
+        commentBody = s.replace(/^[*\t ]+/, "");
+      }
+    } else if (inBlock === "html") {
+      const end = s.indexOf("-->");
+      if (end >= 0) {
+        commentBody = strip(s.slice(0, end));
+        inBlock = null;
+      } else {
+        commentBody = s;
+      }
+    } else if ((mode === "code-c" || mode === "code-php") && s.startsWith("/*")) {
+      const after = s.slice(2);
+      const end = after.indexOf("*/");
+      if (end >= 0) commentBody = after.slice(0, end).replace(/^[ *]+|[ *]+$/g, "");
+      else {
+        commentBody = after.replace(/^[*\t ]+/, "");
+        inBlock = "c";
+      }
+    } else if (mode === "code-html" && s.startsWith("<!--")) {
+      const after = s.slice(4);
+      const end = after.indexOf("-->");
+      if (end >= 0) commentBody = strip(after.slice(0, end));
+      else {
+        commentBody = strip(after);
+        inBlock = "html";
+      }
+    } else if ((mode === "code-c" || mode === "code-php") && s.startsWith("//")) {
+      commentBody = s.replace(/^[/\t ]+/, "");
+    } else if ((mode === "code-hash" || mode === "code-php") && s.startsWith("#")) {
+      if (!s.startsWith("#!") && !HASH_PRAGMA_RE.test(s)) commentBody = s.replace(/^[#\t ]+/, "");
+    } else if (mode === "code-dash" && s.startsWith("--")) {
+      commentBody = s.replace(/^[-\t ]+/, "");
+    }
+
+    if (oldSkip) continue;
+    if (commentBody !== null) {
+      if (strip(commentBody)) {
+        scanSentences(commentBody, "artifact-comment", true);
+        if (hits.length >= 20) return hits;
+      }
+      continue;
+    }
+    if (CODE_SKIP_LINE_RE.test(line)) continue;
+    for (const val of extractCodeStrings(line, mode)) {
+      if (val.length < 3 || isTechnical(val)) continue;
+      for (const piece of val.split(/\\[nr]/)) {
+        if (strip(piece)) {
+          scanSentences(piece, "artifact-string", false);
+          if (hits.length >= 20) return hits;
+        }
+      }
+    }
+  }
+  return hits;
+}
+
+function parseApplyPatch(patchText) {
+  const edits = [];
+  let curPath = null;
+  let oldLines = [];
+  let newLines = [];
+  const flush = () => {
+    if (curPath !== null && newLines.length) edits.push([curPath, newLines.join("\n"), oldLines.join("\n")]);
+    curPath = null;
+    oldLines = [];
+    newLines = [];
+  };
+  for (const line of splitlines(patchText)) {
+    if (line.startsWith("*** Update File: ")) {
+      flush();
+      curPath = line.slice("*** Update File: ".length).trim();
+    } else if (line.startsWith("*** Add File: ")) {
+      flush();
+      curPath = line.slice("*** Add File: ".length).trim();
+    } else if (line.startsWith("*** Delete File: ") || line.startsWith("*** End Patch")) {
+      flush();
+    } else if (line.startsWith("*** Move to: ")) {
+      curPath = line.slice("*** Move to: ".length).trim();
+    } else if (curPath !== null) {
+      if (line.startsWith("@@") || line.startsWith("\\ No newline")) continue;
+      if (line.startsWith("+") && !line.startsWith("+++")) newLines.push(line.slice(1));
+      else if (line.startsWith("-") && !line.startsWith("---")) oldLines.push(line.slice(1));
+      else if (line.startsWith(" ")) {
+        oldLines.push(line.slice(1));
+        newLines.push(line.slice(1));
+      }
+    }
+  }
+  flush();
+  return edits;
+}
+
+/** Extract [[path, newText, oldText], ...] edits from a host tool call payload. */
+export function extractArtifactEdits(toolName, toolInput) {
+  const name = String(toolName || "").trim().toLowerCase();
+  if (ART_IGNORE_TOOLS.has(name)) return [];
+  let inp = toolInput;
+  if (typeof inp === "string") {
+    const s = inp.trim();
+    if (s.startsWith("{") || s.startsWith("[")) {
+      try {
+        inp = JSON.parse(s);
+      } catch {
+        inp = s;
+      }
+    }
+  }
+  if (typeof inp === "string") return inp.includes("*** Begin Patch") ? parseApplyPatch(inp) : [];
+  if (!inp || typeof inp !== "object" || Array.isArray(inp)) return [];
+  for (const k of ["patch", "input", "diff"]) {
+    if (typeof inp[k] === "string" && inp[k].includes("*** Begin Patch")) return parseApplyPatch(inp[k]);
+  }
+  let path = "";
+  for (const k of ["file_path", "path", "filePath", "notebook_path", "target_file", "filename", "file"]) {
+    if (typeof inp[k] === "string" && inp[k].trim()) {
+      path = inp[k].trim();
+      break;
+    }
+  }
+  const pickStr = (obj, keys, nonEmpty = true) => {
+    for (const k of keys) {
+      if (typeof obj[k] === "string" && (!nonEmpty || obj[k])) return obj[k];
+    }
+    return "";
+  };
+  const newKeys = ["new_string", "new_str", "replacement", "new_text", "content", "new_source"];
+  const oldKeys = ["old_string", "old_str", "target", "old_text"];
+  if (Array.isArray(inp.edits)) {
+    const edits = [];
+    for (const item of inp.edits) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      let itemPath = path;
+      for (const k of ["file_path", "path", "filePath", "target_file", "filename", "file"]) {
+        if (typeof item[k] === "string" && item[k].trim()) {
+          itemPath = item[k].trim();
+          break;
+        }
+      }
+      const newText = pickStr(item, newKeys, true);
+      const oldText = pickStr(item, oldKeys, false);
+      if (newText && (itemPath || ART_EDIT_TOOLS.has(name))) edits.push([itemPath, newText, oldText]);
+    }
+    return edits;
+  }
+  const newText = pickStr(inp, newKeys, true);
+  const oldText = pickStr(inp, oldKeys, false);
+  return newText && (path || ART_EDIT_TOOLS.has(name)) ? [[path, newText, oldText]] : [];
+}
+
+/** Non-forcing advisory listing up to 8 distinct suspected mixed-script tokens. */
+export function artifactFeedback(hits, path = "", target = "ko") {
+  const words = [];
+  for (const h of hits) {
+    const w = String(h[1]).trim();
+    if (w && !words.includes(w)) words.push(w);
+  }
+  if (!words.length) return "";
+  const shown = words.slice(0, 8).map((w) => "`" + w + "`").join(", ");
+  const label = String(path || "").trim();
+  if (target === "ko") {
+    const loc = label ? "`" + label + "`" : "편집한 파일";
+    return `[pure-language] ${loc}에 다른 문자 체계가 섞인 것으로 보이는 표현이 있습니다: ${shown}. 의도한 표기라면 그대로 두고, 실수로 섞였다면 고쳐 주세요.`;
+  }
+  if (target === "ja") {
+    const loc = label ? "`" + label + "`" : "編集したファイル";
+    return `[pure-language] ${loc}に異なる文字体系が混入した疑いがあります: ${shown}。意図的な表記ならそのままにし、誤混入なら修正してください。`;
+  }
+  if (target === "zh") {
+    const loc = label ? "`" + label + "`" : "编辑的文件";
+    return `[pure-language] ${loc}中疑似混入了其他文字体系: ${shown}。如有意保留请忽略，若为误混请修正。`;
+  }
+  const loc = label ? "`" + label + "`" : "the edited file";
+  return `[pure-language] Suspected mixed-script text in ${loc}: ${shown}. If intentional, leave it as is; otherwise fix it.`;
 }

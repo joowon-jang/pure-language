@@ -143,6 +143,45 @@ def builtin_cases():
         cases.append({"op": "normlang", "value": v})
     for m in TEXTS + [m for ms in MSGS for m in ms] + [OWN_WORDS_MSG]:
         cases.append({"op": "ownwords", "text": m})
+    artifact_cases = [
+        {"new_text": "이 기능은 데이터를 处理합니다.\n\n```py\n# 处理\n```\n", "path": "README.md"},
+        {"new_text": "| 한국어 | 処理 | English |\n|---|---|---|\n| 정상 | 正常 데이터 | clean |", "path": "README.md"},
+        {"new_text": "내정 취소(内定取消し)와 처리(处理) 및 \"日本語の例\" 그리고 `处理`와 https://example.com/处理", "path": "docs.md"},
+        {"new_text": "처리(데이터를 处理한다)는 잘못입니다.", "path": "docs.md"},
+        {"new_text": "내정(内定) → 채용(採用) <-> 保留", "path": "docs.md"},
+        {"new_text": "---\ntitle: 处理\n---\n깨끗한 한국어 문서입니다.", "path": "post.md"},
+        {"new_text": "// 데이터를 处理한다\nconst msg = \"설정을 保存했습니다\";\nconst ok = \"こんにちは\";\nconst tmpl = `값 ${x}을 保存한다`;", "path": "app.ts"},
+        {"new_text": "# 설정을 处理합니다.\n# -*- coding: utf-8 -*-\n\"\"\"단일 줄 处理 docstring\"\"\"\nre.compile(r\"处理\")\nmsg = '로그를 Сохранить했습니다'", "path": "mod.py"},
+        {"new_text": "-- 쿼리 处理 주석\nSELECT '결과를 保存했습니다';", "path": "query.sql"},
+        {"new_text": "<!-- 문서를 处理합니다 -->\n<div>정상</div>", "path": "index.html"},
+        {"new_text": "{\"ko\": \"저장\", \"ja\": \"保存\", \"err\": \"데이터를 处理하지 못했습니다\"}", "path": "locales.json"},
+        {"new_text": "// Δt = 5μs, α와 β는 정상이며 Ω는 저항입니다.", "path": "math.c"},
+        {"new_text": "// 기존 데이터 处理 라인\n// 새 데이터 保存 라인", "old_text": "// 기존 데이터 处理 라인", "path": "a.js"},
+        {"new_text": "// データを处理します\n// 日本の学校で議論します", "path": "ja.js"},
+        {"new_text": "// This parser handles configuration files safely and reliably without 修改 anything.", "path": "en.ts"},
+        {"new_text": "// 한국어와 日本語 를 따로 씁니다.", "path": "mix.js", "allowed": ["ja"]},
+        {"new_text": "// 데이터를 处理한다", "path": "bundle.min.js"},
+        {"new_text": "// 데이터를 处理한다", "path": "package-lock.json"},
+        {"new_text": "// 데이터를 处理한다", "path": "image.png"},
+        {"new_text": "Это важный вопрос, 확인 нужен.", "path": "ru.md"},
+        {"new_text": "📎 `处理` 데이터를 保存한다", "path": "emoji.md"},
+    ]
+    for ac in artifact_cases:
+        cases.append({"op": "artifact", **ac})
+    cases += [
+        {"op": "artifact_edits", "tool_name": "Write", "tool_input": {"file_path": "a.py", "content": "x = 1"}},
+        {"op": "artifact_edits", "tool_name": "Edit", "tool_input": {"file_path": "a.ts", "old_string": "a", "new_string": "b"}},
+        {"op": "artifact_edits", "tool_name": "MultiEdit", "tool_input": {"file_path": "b.ts", "edits": [{"old_string": "x", "new_string": "y"}, {"file_path": "c.py", "new_string": "z"}]}},
+        {"op": "artifact_edits", "tool_name": "NotebookEdit", "tool_input": {"notebook_path": "nb.ipynb", "new_source": "# 주석 处理"}},
+        {"op": "artifact_edits", "tool_name": "apply_patch", "tool_input": "*** Begin Patch\n*** Update File: foo.py\n@@\n-old\n+new 处理\n*** Add File: bar.md\n+hello\n*** End Patch"},
+        {"op": "artifact_edits", "tool_name": "Edit", "tool_input": json.dumps({"file_path": "j.js", "old_string": "1", "new_string": "2"})},
+        {"op": "artifact_edits", "tool_name": "Read", "tool_input": {"file_path": "a.py", "content": "x"}},
+        {"op": "artifact_edits", "tool_name": "Bash", "tool_input": {"command": "echo hi"}},
+    ]
+    fb_hits = [["artifact-doc", "处理", "ctx"], ["artifact-doc", "保存", "ctx2"], ["artifact-doc", "处理", "dup"]]
+    for tgt in ("ko", "en", "ja", "zh", "fr"):
+        cases.append({"op": "artifact_feedback", "hits": fb_hits, "path": "src/a.py", "target": tgt})
+        cases.append({"op": "artifact_feedback", "hits": fb_hits, "path": "", "target": tgt})
     return cases
 
 
@@ -193,6 +232,13 @@ def py_run(c):
         return E.normalize_language(c["value"])
     if c["op"] == "ownwords":
         return E.own_words(c["text"])
+    if c["op"] == "artifact":
+        return [list(h) for h in E.check_artifact(c["new_text"], old_text=c.get("old_text", ""),
+                                                 path=c.get("path", ""), allowed=frozenset(c.get("allowed") or ()))]
+    if c["op"] == "artifact_edits":
+        return [list(e) for e in E.extract_artifact_edits(c.get("tool_name", ""), c.get("tool_input"))]
+    if c["op"] == "artifact_feedback":
+        return E.artifact_feedback(c.get("hits") or [], path=c.get("path", ""), target=c.get("target", "ko"))
     return None
 
 

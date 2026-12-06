@@ -14,6 +14,9 @@ Public API
   rewrite_instructions(target, allowed, sample, lines=()) / REWRITE_SCHEMA
   channel_context(message) -> the channel history a gateway put above the message
   write_log(path, session_id, hits)
+  check_artifact(new_text, old_text="", path="", allowed=frozenset()) -> artifact hits
+  extract_artifact_edits(tool_name, tool_input) -> [(path, new_text, old_text)]
+  artifact_feedback(hits, path="", target="ko") -> str
 """
 
 import json
@@ -1780,3 +1783,572 @@ def note_feedback(target, earlier=False):
 def note_off_language(text, target, allowed=frozenset()):
     """A progress note (short text before a tool call) written in another language."""
     return wrong_language(text, target, allowed, min_letters=12)
+
+
+# ------------------------------------------------------------ artifact check
+_HANGUL_SYL_RUN = re.compile("[\uAC00-\uD7A3]+")
+_LATIN_WORD_ART_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]{2,}")
+_LATIN_CH_ART_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]")
+_HAS_LETTER_RE = re.compile(r"[^\W\d_]", re.U)
+_PAREN_GLOSS_RE = re.compile(r"[(（]([^()（）\r\n]{1,60})[)）]")
+_ART_QUOTE_RE = re.compile(
+    r'"([^"\r\n]{1,80})"|(?<![A-Za-z0-9_])\'([^\'\r\n]{1,80})\'(?![A-Za-z0-9_])'
+    r'|“([^”\r\n]{1,80})”|‘([^’\r\n]{1,80})’|「([^」\r\n]{1,80})」|『([^』\r\n]{1,80})』'
+)
+_ARROW_SEP_RE = re.compile(r"\s*(?:→|↔|<->|->|=>)\s*")
+_MD_SEP_ROW_RE = re.compile(r"^\|?[\s:|-]+\|?$")
+_SENT_BREAK_ART_RE = re.compile(r"(?:[.!?]\s|[。！？])")
+_HASH_PRAGMA_RE = re.compile(r"^#+\s*(?:-\*-|coding[:=]|noqa\b|type:\s|pragma:|pylint:|fmt:|isort:|ruff:)", re.I)
+_CODE_SKIP_LINE_RE = re.compile(
+    r"^\s*(?:import\b|from\s+\S+\s+import\b|export\s+.*\s+from\b|#include\b|using\b|package\b)"
+    r"|\b(?:re\.compile|new\s+RegExp)\s*\("
+)
+_TEMPLATE_INTERP_RE = re.compile(r"\$\{[^{}\r\n]*\}")
+
+_LOCK_FILES = {
+    "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "cargo.lock", "uv.lock",
+    "poetry.lock", "composer.lock", "gemfile.lock", "bun.lock", "bun.lockb",
+}
+_DOC_EXTS = {".md", ".markdown", ".mdx", ".txt", ".rst", ".adoc", ".org"}
+_CODE_C_EXTS = {
+    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".rs", ".go", ".java", ".kt", ".kts",
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".cs", ".swift", ".scala",
+    ".css", ".scss", ".less", ".jsonc", ".dart", ".zig", ".v", ".groovy", ".gradle",
+}
+_CODE_HASH_EXTS = {
+    ".py", ".pyi", ".ipynb", ".rb", ".sh", ".bash", ".zsh", ".ps1", ".psm1",
+    ".yaml", ".yml", ".toml", ".r", ".pl", ".pm", ".fish", ".mk", ".cmake",
+}
+_CODE_HASH_NAMES = {"dockerfile", "makefile", "rakefile", "gemfile", "justfile"}
+_CODE_DASH_EXTS = {".sql", ".lua", ".hs", ".elm", ".ada", ".vhdl"}
+_CODE_HTML_EXTS = {".html", ".htm", ".xml", ".xhtml", ".vue", ".svelte"}
+
+_ART_IGNORE_TOOLS = {
+    "read", "read_file", "grep", "glob", "ls", "find", "bash", "shell", "terminal",
+    "exec_command", "web_fetch", "search_web",
+}
+_ART_EDIT_TOOLS = {
+    "write", "edit", "multiedit", "multi_edit", "notebookedit", "notebook_edit",
+    "write_file", "edit_file", "create_file", "replace_file_content", "multi_replace_file_content",
+    "apply_patch", "patch", "str_replace", "str_replace_editor", "insert_edit_into_file",
+}
+
+
+def _artifact_mode(path):
+    p = (path or "").strip().replace("\\", "/")
+    if not p:
+        return "doc"
+    base = p.rsplit("/", 1)[-1].lower()
+    if base.endswith((".min.js", ".min.css", ".min.mjs", ".map")) or base in _LOCK_FILES:
+        return None
+    ext = ("." + base.rsplit(".", 1)[1]) if "." in base else ""
+    if ext in _DOC_EXTS:
+        return "doc"
+    if ext in _CODE_C_EXTS:
+        return "code-c"
+    if ext in _CODE_HASH_EXTS or base in _CODE_HASH_NAMES:
+        return "code-hash"
+    if ext == ".php":
+        return "code-php"
+    if ext in _CODE_DASH_EXTS:
+        return "code-dash"
+    if ext in _CODE_HTML_EXTS:
+        return "code-html"
+    if ext == ".json":
+        return "code-json"
+    return None
+
+
+def _artifact_non_latin_tokens(text):
+    tokens = set(_HANGUL_SYL_RUN.findall(text)) | set(_KANA_RUN.findall(text)) | set(_HAN_RUN.findall(text))
+    for s, rx in _SCRIPT_RE.items():
+        for m in rx.finditer(text):
+            if s != "greek" or len(m.group(0)) >= 3:
+                tokens.add(m.group(0))
+    return tokens
+
+
+def _strip_frontmatter(text):
+    lines = text.split("\n")
+    if not lines:
+        return text
+    first = lines[0][:-1] if lines[0].endswith("\r") else lines[0]
+    if first != "---":
+        return text
+    for i in range(1, len(lines)):
+        cur = lines[i][:-1] if lines[i].endswith("\r") else lines[i]
+        if cur == "---":
+            return "\n" * (i + 1) + "\n".join(lines[i + 1:])
+    return text
+
+
+def _scan_segment_mixed(seg, allowed):
+    if not seg or not seg.strip():
+        return []
+    ko_runs = list(_HANGUL_SYL_RUN.finditer(seg))
+    kana_runs = list(_KANA_RUN.finditer(seg))
+    han_runs = list(_HAN_RUN.finditer(seg))
+    other_runs = {}
+    for s, rx in _SCRIPT_RE.items():
+        ms = [m for m in rx.finditer(seg) if s != "greek" or len(m.group(0)) >= 3]
+        if ms:
+            other_runs[s] = ms
+    ko_n = sum(len(m.group(0)) for m in ko_runs)
+    kana_n = sum(len(m.group(0)) for m in kana_runs)
+    han_n = sum(len(m.group(0)) for m in han_runs)
+    other_n = {s: sum(len(m.group(0)) for m in other_runs.get(s, ())) for s in _SCRIPT_RANGES}
+    top_other = max(other_n, key=other_n.get)
+    top_other_n = other_n[top_other]
+    latin_cnt = len(_LATIN_CH_ART_RE.findall(seg))
+    latin_words = _LATIN_WORD_ART_RE.findall(seg)
+    non_latin_n = ko_n + kana_n + han_n + sum(other_n.values())
+
+    dom = None
+    if (kana_n >= 2 and kana_n * 3 >= han_n and kana_n >= ko_n and kana_n * 2 >= top_other_n) or (
+        kana_n >= 1 and han_n >= 2 and ko_n == 0 and top_other_n == 0
+    ):
+        dom = "ja"
+    elif ko_n >= 2 and ko_n >= han_n and ko_n * 2 >= top_other_n:
+        dom = "ko"
+    elif han_n >= 2 and han_n * 3 >= top_other_n and not (latin_cnt >= 24 and len(latin_words) >= 4 and han_n * 4 < latin_cnt):
+        dom = "zh"
+    elif top_other_n >= 3 and not (latin_cnt >= 24 and len(latin_words) >= 4 and top_other_n * 4 < latin_cnt):
+        dom = top_other
+    elif latin_cnt >= 16 and len(latin_words) >= 4 and 0 < non_latin_n * 4 < latin_cnt:
+        dom = "latin"
+    if not dom:
+        return []
+
+    def glued(a, b, dom_rx):
+        before = seg[a - 1] if a > 0 else ""
+        after = seg[b] if b < len(seg) else ""
+        return bool((before and dom_rx.search(before)) or (after and dom_rx.search(after)))
+
+    def script_ok(s):
+        return any(_LANG_SCRIPT.get(l) == s for l in allowed)
+
+    hits = []
+
+    def add_match(m):
+        a, b = m.start(), m.end()
+        hits.append((a, b, m.group(0), seg[max(0, a - 20): b + 20].strip()))
+
+    if dom == "ko":
+        for m in kana_runs:
+            if not ("ja" in allowed and not glued(m.start(), m.end(), _HANGUL_CH)):
+                add_match(m)
+        for m in han_runs:
+            tok = m.group(0)
+            if {"ja", "zh"} & allowed:
+                if glued(m.start(), m.end(), _HANGUL_CH) or ("zh" not in allowed and any(c in _ZH_FUNC for c in tok)):
+                    add_match(m)
+            else:
+                add_match(m)
+        for s, ms in other_runs.items():
+            for m in ms:
+                if not (script_ok(s) and not glued(m.start(), m.end(), _HANGUL_CH)):
+                    add_match(m)
+    elif dom == "ja":
+        for m in ko_runs:
+            if not ("ko" in allowed and not glued(m.start(), m.end(), _KANA_RE)):
+                add_match(m)
+        if "zh" not in allowed and _JA_HAN:
+            for m in han_runs:
+                if any(ch not in _JA_HAN for ch in m.group(0)):
+                    add_match(m)
+        for s, ms in other_runs.items():
+            for m in ms:
+                if not (script_ok(s) and not glued(m.start(), m.end(), _KANA_RE)):
+                    add_match(m)
+    elif dom == "zh":
+        for m in ko_runs:
+            if not ("ko" in allowed and not glued(m.start(), m.end(), _HAN_RUN)):
+                add_match(m)
+        for m in kana_runs:
+            if not ("ja" in allowed and not glued(m.start(), m.end(), _HAN_RUN)):
+                add_match(m)
+        for s, ms in other_runs.items():
+            for m in ms:
+                if not (script_ok(s) and not glued(m.start(), m.end(), _HAN_RUN)):
+                    add_match(m)
+    elif dom in _SCRIPT_RANGES:
+        dom_rx = _SCRIPT_RE[dom]
+        for m in ko_runs:
+            if not ("ko" in allowed and not glued(m.start(), m.end(), dom_rx)):
+                add_match(m)
+        for m in kana_runs:
+            if not ("ja" in allowed and not glued(m.start(), m.end(), dom_rx)):
+                add_match(m)
+        for m in han_runs:
+            if not (({"ja", "zh"} & allowed) and not glued(m.start(), m.end(), dom_rx)):
+                add_match(m)
+        for s, ms in other_runs.items():
+            if s != dom:
+                for m in ms:
+                    if not (script_ok(s) and not glued(m.start(), m.end(), dom_rx)):
+                        add_match(m)
+    elif dom == "latin":
+        for m in ko_runs:
+            if "ko" not in allowed:
+                add_match(m)
+        for m in kana_runs:
+            if "ja" not in allowed:
+                add_match(m)
+        for m in han_runs:
+            if not ({"ja", "zh"} & allowed):
+                add_match(m)
+        for s, ms in other_runs.items():
+            if not script_ok(s):
+                for m in ms:
+                    add_match(m)
+
+    hits.sort(key=lambda x: x[0])
+    return hits
+
+
+def _mask_artifact_unit(unit, allowed, allow_quotes):
+    spans = (
+        [(m.start(), m.end()) for m in _INLINE_CODE.finditer(unit)]
+        + path_spans(unit)
+        + _md_link_dests(unit)
+    )
+    chars = list(unit)
+    for a, b in _merge_spans(spans):
+        for k in range(a, b):
+            chars[k] = " "
+    u = "".join(chars)
+
+    def blank_if_pure(m, inner):
+        if inner and _HAS_LETTER_RE.search(inner) and not _scan_segment_mixed(inner, allowed):
+            return " " * (m.end() - m.start())
+        return m.group(0)
+
+    def repl_paren(m):
+        inner = m.group(1)
+        if _SENT_BREAK_ART_RE.search(inner):
+            return m.group(0)
+        return blank_if_pure(m, inner)
+
+    u = _PAREN_GLOSS_RE.sub(repl_paren, u)
+    if allow_quotes:
+        def repl_quote(m):
+            inner = next((g for g in m.groups() if g is not None), "")
+            return blank_if_pure(m, inner)
+        u = _ART_QUOTE_RE.sub(repl_quote, u)
+    return u
+
+
+def _extract_code_strings(line, mode):
+    out = []
+    n = len(line)
+    i = 0
+    allow_single = mode != "code-json"
+    allow_backtick = mode in ("code-c", "code-php")
+    allow_triple = mode == "code-hash"
+    while i < n:
+        ch = line[i]
+        if (mode in ("code-c", "code-php") and line.startswith(("//", "/*"), i)) or (
+            mode in ("code-hash", "code-php") and ch == "#"
+        ) or (mode == "code-dash" and line.startswith("--", i)):
+            break
+        if allow_triple and (line.startswith('"""', i) or line.startswith("'''", i)):
+            q3 = line[i:i + 3]
+            end = line.find(q3, i + 3)
+            if end < 0:
+                break
+            out.append(line[i + 3:end])
+            i = end + 3
+            continue
+        if ch == '"' or (ch == "'" and allow_single and (i == 0 or not re.match(r"[A-Za-z0-9_]", line[i - 1]))) or (
+            ch == "`" and allow_backtick
+        ):
+            q = ch
+            j = i + 1
+            closed = False
+            while j < n:
+                c = line[j]
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == q:
+                    closed = True
+                    break
+                j += 1
+            if not closed:
+                i += 1
+                continue
+            val = line[i + 1:j]
+            if q == "`":
+                val = _TEMPLATE_INTERP_RE.sub(" ", val)
+            out.append(val)
+            i = j + 1
+            continue
+        i += 1
+    return out
+
+
+def _split_md_table_cells(line):
+    kept = []
+
+    def hide(m):
+        kept.append(m.group(0))
+        return chr(0xE200 + len(kept) - 1)
+
+    masked = _INLINE_CODE.sub(hide, line)
+    raw_cells = re.split(r"(?<!\\)\|", masked)
+    cells = []
+    for cell in raw_cells:
+        for k, piece in enumerate(kept):
+            cell = cell.replace(chr(0xE200 + k), piece)
+        if cell.strip():
+            cells.append(cell)
+    return cells
+
+
+def check_artifact(new_text, old_text="", path="", allowed=frozenset()):
+    """Find suspected intra-unit mixed-script leaks in edited/written file text.
+
+    Never mutates files; returns up to 20 deduplicated ``(kind, token, snippet)``
+    hits across ``artifact-doc``, ``artifact-comment``, and ``artifact-string``."""
+    if not isinstance(new_text, str) or not new_text.strip():
+        return []
+    mode = _artifact_mode(path)
+    if not mode:
+        return []
+    allowed = frozenset(allowed or ())
+    old_text = old_text if isinstance(old_text, str) else ""
+    old_lines = {l.strip() for l in old_text.splitlines() if l.strip()}
+    old_tokens = _artifact_non_latin_tokens(old_text) if old_text else set()
+
+    hits = []
+    seen = set()
+
+    def scan_unit(unit, kind, allow_quotes):
+        if len(hits) >= 20 or not unit or not unit.strip():
+            return
+        masked = _mask_artifact_unit(unit, allowed, allow_quotes)
+        for seg in _ARROW_SEP_RE.split(masked):
+            if not seg or not seg.strip():
+                continue
+            for _, _, tok, snippet in _scan_segment_mixed(seg, allowed):
+                if old_text and (tok in old_tokens or tok in old_text):
+                    continue
+                key = (kind, tok)
+                if key not in seen:
+                    seen.add(key)
+                    hits.append((kind, tok, snippet))
+                    if len(hits) >= 20:
+                        return
+
+    def scan_sentences(text, kind, allow_quotes):
+        for a, b in _sentences(text):
+            scan_unit(text[a:b], kind, allow_quotes)
+            if len(hits) >= 20:
+                return
+
+    if mode == "doc":
+        body = _strip_frontmatter(new_text)
+        parts = _split_code_blocks(body)
+        for idx in range(0, len(parts), 2):
+            lines = parts[idx].splitlines()
+            tech = technical_lines(lines)
+            for j, line in enumerate(lines):
+                if j in tech:
+                    continue
+                s = line.strip()
+                if not s or s in old_lines:
+                    continue
+                if "|" in s and (s.startswith("|") or s.count("|") >= 2) and not _MD_SEP_ROW_RE.match(s):
+                    for cell in _split_md_table_cells(line):
+                        scan_unit(cell, "artifact-doc", True)
+                        if len(hits) >= 20:
+                            return hits
+                else:
+                    scan_sentences(line, "artifact-doc", True)
+                    if len(hits) >= 20:
+                        return hits
+        return hits
+
+    in_block = None
+    for line in new_text.splitlines():
+        s = line.strip()
+        old_skip = not s or s in old_lines
+        comment_body = None
+        if in_block == "c":
+            end = s.find("*/")
+            if end >= 0:
+                comment_body = s[:end].lstrip("* \t")
+                in_block = None
+            else:
+                comment_body = s.lstrip("* \t")
+        elif in_block == "html":
+            end = s.find("-->")
+            if end >= 0:
+                comment_body = s[:end].strip()
+                in_block = None
+            else:
+                comment_body = s
+        elif mode in ("code-c", "code-php") and s.startswith("/*"):
+            after = s[2:]
+            end = after.find("*/")
+            if end >= 0:
+                comment_body = after[:end].strip(" *")
+            else:
+                comment_body = after.lstrip("* \t")
+                in_block = "c"
+        elif mode == "code-html" and s.startswith("<!--"):
+            after = s[4:]
+            end = after.find("-->")
+            if end >= 0:
+                comment_body = after[:end].strip()
+            else:
+                comment_body = after.strip()
+                in_block = "html"
+        elif mode in ("code-c", "code-php") and s.startswith("//"):
+            comment_body = s.lstrip("/ \t")
+        elif mode in ("code-hash", "code-php") and s.startswith("#"):
+            if not s.startswith("#!") and not _HASH_PRAGMA_RE.match(s):
+                comment_body = s.lstrip("# \t")
+        elif mode == "code-dash" and s.startswith("--"):
+            comment_body = s.lstrip("- \t")
+
+        if old_skip:
+            continue
+        if comment_body is not None:
+            if comment_body.strip():
+                scan_sentences(comment_body, "artifact-comment", True)
+                if len(hits) >= 20:
+                    return hits
+            continue
+        if _CODE_SKIP_LINE_RE.search(line):
+            continue
+        for val in _extract_code_strings(line, mode):
+            if len(val) < 3 or is_technical(val):
+                continue
+            for piece in re.split(r"\\[nr]", val):
+                if piece.strip():
+                    scan_sentences(piece, "artifact-string", False)
+                    if len(hits) >= 20:
+                        return hits
+    return hits
+
+
+def _parse_apply_patch(patch_text):
+    edits = []
+    cur_path = None
+    old_lines = []
+    new_lines = []
+
+    def flush():
+        nonlocal cur_path, old_lines, new_lines
+        if cur_path is not None and new_lines:
+            edits.append((cur_path, "\n".join(new_lines), "\n".join(old_lines)))
+        cur_path = None
+        old_lines = []
+        new_lines = []
+
+    for line in patch_text.splitlines():
+        if line.startswith("*** Update File: "):
+            flush()
+            cur_path = line[len("*** Update File: "):].strip()
+        elif line.startswith("*** Add File: "):
+            flush()
+            cur_path = line[len("*** Add File: "):].strip()
+        elif line.startswith(("*** Delete File: ", "*** End Patch")):
+            flush()
+        elif line.startswith("*** Move to: "):
+            cur_path = line[len("*** Move to: "):].strip()
+        elif cur_path is not None:
+            if line.startswith("@@") or line.startswith("\\ No newline"):
+                continue
+            if line.startswith("+") and not line.startswith("+++"):
+                new_lines.append(line[1:])
+            elif line.startswith("-") and not line.startswith("---"):
+                old_lines.append(line[1:])
+            elif line.startswith(" "):
+                old_lines.append(line[1:])
+                new_lines.append(line[1:])
+    flush()
+    return edits
+
+
+def extract_artifact_edits(tool_name, tool_input):
+    """Extract ``[(path, new_text, old_text)]`` edits from a host tool call payload."""
+    name = (tool_name or "").strip().lower()
+    if name in _ART_IGNORE_TOOLS:
+        return []
+    inp = tool_input
+    if isinstance(inp, str):
+        s = inp.strip()
+        if s.startswith(("{", "[")):
+            try:
+                inp = json.loads(s)
+            except ValueError:
+                inp = s
+    if isinstance(inp, str):
+        return _parse_apply_patch(inp) if "*** Begin Patch" in inp else []
+    if not isinstance(inp, dict):
+        return []
+    for k in ("patch", "input", "diff"):
+        v = inp.get(k)
+        if isinstance(v, str) and "*** Begin Patch" in v:
+            return _parse_apply_patch(v)
+    path = ""
+    for k in ("file_path", "path", "filePath", "notebook_path", "target_file", "filename", "file"):
+        v = inp.get(k)
+        if isinstance(v, str) and v.strip():
+            path = v.strip()
+            break
+    edits = []
+    if isinstance(inp.get("edits"), list):
+        for item in inp["edits"]:
+            if not isinstance(item, dict):
+                continue
+            item_path = path
+            for k in ("file_path", "path", "filePath", "target_file", "filename", "file"):
+                v = item.get(k)
+                if isinstance(v, str) and v.strip():
+                    item_path = v.strip()
+                    break
+            new_text = next((item[k] for k in ("new_string", "new_str", "replacement", "new_text", "content", "new_source")
+                             if isinstance(item.get(k), str) and item.get(k)), "")
+            old_text = next((item[k] for k in ("old_string", "old_str", "target", "old_text")
+                             if isinstance(item.get(k), str)), "")
+            if new_text and (item_path or name in _ART_EDIT_TOOLS):
+                edits.append((item_path, new_text, old_text))
+        return edits
+    new_text = next((inp[k] for k in ("new_string", "new_str", "replacement", "new_text", "content", "new_source")
+                     if isinstance(inp.get(k), str) and inp.get(k)), "")
+    old_text = next((inp[k] for k in ("old_string", "old_str", "target", "old_text")
+                     if isinstance(inp.get(k), str)), "")
+    if new_text and (path or name in _ART_EDIT_TOOLS):
+        edits.append((path, new_text, old_text))
+    return edits
+
+
+def artifact_feedback(hits, path="", target="ko"):
+    """Non-forcing advisory listing up to 8 distinct suspected mixed-script tokens."""
+    words = []
+    for h in hits:
+        w = str(h[1]).strip()
+        if w and w not in words:
+            words.append(w)
+    if not words:
+        return ""
+    shown = ", ".join("`%s`" % w for w in words[:8])
+    label = (path or "").strip()
+    if target == "ko":
+        loc = "`%s`" % label if label else "편집한 파일"
+        return ("[pure-language] %s에 다른 문자 체계가 섞인 것으로 보이는 표현이 있습니다: %s. "
+                "의도한 표기라면 그대로 두고, 실수로 섞였다면 고쳐 주세요." % (loc, shown))
+    if target == "ja":
+        loc = "`%s`" % label if label else "編集したファイル"
+        return ("[pure-language] %sに異なる文字体系が混入した疑いがあります: %s。"
+                "意図的な表記ならそのままにし、誤混入なら修正してください。" % (loc, shown))
+    if target == "zh":
+        loc = "`%s`" % label if label else "编辑的文件"
+        return ("[pure-language] %s中疑似混入了其他文字体系: %s。"
+                "如有意保留请忽略，若为误混请修正。" % (loc, shown))
+    loc = "`%s`" % label if label else "the edited file"
+    return ("[pure-language] Suspected mixed-script text in %s: %s. "
+            "If intentional, leave it as is; otherwise fix it." % (loc, shown))

@@ -42,6 +42,9 @@ for (const c of cases) {
     } else if (c.op === "tech") out.push(sorted(E.technicalLines(c.lines)).map(Number).sort((a, b) => a - b));
     else if (c.op === "normlang") out.push(E.normalizeLanguage(c.value));
     else if (c.op === "ownwords") out.push(E.ownWords(c.text));
+    else if (c.op === "artifact") out.push(E.checkArtifact(c.new_text, { oldText: c.old_text || "", path: c.path || "", allowed: c.allowed || [] }));
+    else if (c.op === "artifact_edits") out.push(E.extractArtifactEdits(c.tool_name || "", c.tool_input));
+    else if (c.op === "artifact_feedback") out.push(E.artifactFeedback(c.hits || [], c.path || "", c.target || "ko"));
     else out.push(null);
   } catch (e) {
     out.push({ error: String(e && e.stack || e) });

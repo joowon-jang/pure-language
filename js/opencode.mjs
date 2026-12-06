@@ -8,10 +8,10 @@
 // Settings: ~/.config/opencode/pure-language.json (or $OPENCODE_CONFIG_DIR),
 // plugin options in cli.json/opencode config, or ~/.pure-language/settings.json.
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import * as E from "./engine.mjs";
 import { loadSettings } from "./settings.mjs";
-import { Turns, toolText, toolReminder, feedback, worthAsking, engineOpts, debug } from "./common.mjs";
+import { Turns, toolText, toolReminder, checkToolArtifacts, feedback, worthAsking, engineOpts, debug } from "./common.mjs";
 
 /** Settings file paths checked by the OpenCode v2 adapter (later wins). */
 export function _configPaths() {
@@ -126,9 +126,18 @@ export default {
         input.status === "completed" ? input.result : [input.error?.message, input.error],
       ).join("\n");
       turns.addTool(sessionID, out);
+      const turn = turns.get(sessionID);
+      const art = checkToolArtifacts(
+        input.tool || input.name,
+        input.args ?? input.input ?? input.arguments,
+        turn,
+        cfg,
+        { sessionId: sessionID, logPath: join(dirname(_configPaths()[1]), "pure-language.log") },
+      );
       if (input.status === "completed" && input.result && typeof input.result === "object") {
-        const rem = toolReminder(turns.get(sessionID), out, cfg);
-        if (rem) input.result = appendToolReminder(input.result, rem);
+        const rem = toolReminder(turn, out, cfg);
+        const note = [art, rem].filter(Boolean).join("\n\n");
+        if (note) input.result = appendToolReminder(input.result, note);
       }
     });
 

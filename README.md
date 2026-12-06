@@ -287,6 +287,7 @@ Optional JSON file; every key is optional.
 | `stream_buffer` | `true` | DeepSeek Harness: buffer each `text` block inside `llm/stream` so leaking lines are cleaned/rewritten before display and storage (`false` streams raw text deltas immediately and relies on an `agent/turn-stopping` replacement list) |
 | `local_fix` | `fallback` | `fallback`: the model rewrites every leaking line, word tables and Hanja readings only when it cannot. `first`: rules first, the model only for what they cannot fix (cheaper, can read awkwardly) |
 | `rewrite_model` | (empty) | Claude Code: model for `claude -p --model` (alias or full name; empty = `haiku`). Oh My Pi / Pi / DeepSeek Harness: model for rewrites as `provider/id` (default: Oh My Pi's `@smol` role, then the session/active model). OpenClaw: model ref for `api.runtime.llm.complete`; choosing one needs `plugins.entries.pure-language.llm.allowModelOverride: true` |
+| `artifact_check` | `off` | Inspect edited files (documents, line-leading comments, single-line strings) for mixed scripts without changing files: `off` (disabled), `log` (record snippets to `pure-language.log` only), or `warn` (also attach a short non-forcing advisory) |
 | `log` | `false` | Write leak snippets (about 20 characters around each hit, never whole answers) to a local log |
 
 On Hermes the rewrite call uses the plugin's own auxiliary slot,

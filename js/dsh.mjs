@@ -10,10 +10,10 @@
 // or ~/.pure-language/settings.json.
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import * as E from "./engine.mjs";
 import { loadSettings } from "./settings.mjs";
-import { wholeHits, Turns, toolText, toolReminder, makeRewriter, parseLines, cleanAnswer, feedback, worthAsking, engineOpts, debug } from "./common.mjs";
+import { wholeHits, Turns, toolText, toolReminder, checkToolArtifacts, makeRewriter, parseLines, cleanAnswer, feedback, worthAsking, engineOpts, debug } from "./common.mjs";
 
 export const name = "pure-language";
 export const inject = ["llm", "systemPrompt"];
@@ -130,18 +130,28 @@ export function apply(ctx, config = {}) {
 
   ctx.on("tools/post-execute", async (exec, result, next) => {
     let out = "";
+    let art = "";
     const agent = exec?.agent;
+    const sid = agent ? sessionOf(agent) : "default";
+    const turn = agent ? turns.get(sid) : null;
     if (agent) {
       out = toolText(result?.content ?? result).join("\n");
-      turns.addTool(sessionOf(agent), out);
+      turns.addTool(sid, out);
+      art = checkToolArtifacts(exec?.name, exec?.arguments, turn, cfg, {
+        sessionId: sid,
+        logPath: join(dirname(_configPaths()[1]), "pure-language.log"),
+      });
     }
     const downstream = await next();
     if (!agent) return downstream;
-    const rem = toolReminder(turns.get(sessionOf(agent)), out, cfg);
-    if (!rem) return downstream;
+    const rem = toolReminder(turn, out, cfg);
+    const added = [];
+    if (rem) added.push(makeNoticeMessage(rem, "language reminder"));
+    if (art) added.push(makeNoticeMessage(art, "artifact check"));
+    if (!added.length) return downstream;
     return {
       ...(downstream || { kind: "accept" }),
-      additionalContexts: [makeNoticeMessage(rem, "language reminder"), ...(downstream?.additionalContexts ?? [])],
+      additionalContexts: [...added, ...(downstream?.additionalContexts ?? [])],
     };
   });
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.11
+
+Core engines (`engine/core.py`, `js/engine.mjs`): added opt-in, pure `check_artifact` / `checkArtifact`, `extract_artifact_edits` / `extractArtifactEdits`, and `artifact_feedback` / `artifactFeedback` to detect accidental intra-unit mixed-script leaks in edited documents (with Markdown table cell splitting and frontmatter/code/quote/gloss/arrow masking), line-leading/block code comments, and single-line string literals, ignoring Latin words and unchanged `old_text` lines/tokens.
+Settings & hosts: added `"artifact_check": "off" | "log" | "warn"` (default `"off"`). Files are never auto-modified. `"log"` records hit snippets to `pure-language.log` without notifying the model; `"warn"` also attaches a short non-forcing advisory in Claude Code, Codex (including `apply_patch`), Hermes, OpenCode v2, and DeepSeek Harness (Pi, Oh My Pi, and OpenClaw support `"log"` audit recording).
+
 ## 0.3.10
 
 All hosts: Orca's notice ("You have 1 orchestration message. Run `orca orchestration check …`."), which Orca types into the terminal as a prompt, no longer decides the answer language. Alone in a message it is the host's, like Claude Code's `<task-notification>`; after the user's text it is dropped. It set English five times in one Korean session, and Stop then asked for the Korean answer again in English.

@@ -1,4 +1,6 @@
 // Pieces shared by the Pi, Oh My Pi, OpenClaw, OpenCode and DeepSeek Harness adapters.
+import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import * as E from "./engine.mjs";
 
 /** PURE_LANGUAGE_DEBUG=1 prints one line per hook call to stderr (no answer text). */
@@ -277,4 +279,45 @@ export function toolReminder(turn, output, cfg) {
   if (turn.target === "en" && !OTHER_SCRIPT.test(String(output))) return "";
   const req = E.requestedLanguages(turn.text || "");
   return E.guardFor(turn.target, new Set([turn.target, ...req]), false);
+}
+
+const LOG_MAX = 1_000_000;
+
+/** Append artifact hit snippets (mirrors engine.core.write_log); rotates at 1 MB and never throws. */
+export function writeArtifactLog(logPath, sessionId, path, hits) {
+  if (!logPath || !hits || !hits.length) return;
+  try {
+    mkdirSync(dirname(logPath), { recursive: true });
+    if (existsSync(logPath) && statSync(logPath).size > LOG_MAX) renameSync(logPath, `${logPath}.1`);
+    const stamp = new Date().toISOString().replace("T", " ").slice(0, 19);
+    const lines = hits.map(([kind, word, ctx]) => {
+      const cleanCtx = String(ctx || "").replace(/[\n\t]/g, " ");
+      return `${stamp}\t${sessionId || "default"}\t[${path || "artifact"}] ${kind}\t${word}\t${cleanCtx}\n`;
+    });
+    appendFileSync(logPath, lines.join(""), "utf8");
+  } catch {
+    /* never break the host on log failures */
+  }
+}
+
+/** Check edited file payloads from a tool call; logs and optionally returns a non-forcing advisory. */
+export function checkToolArtifacts(toolName, toolInput, turn, cfg, opts = {}) {
+  const mode = cfg?.artifact_check || "off";
+  if (mode === "off" || turn?.skip) return "";
+  const edits = E.extractArtifactEdits(toolName, toolInput);
+  if (!edits.length) return "";
+  const allowed = turn ? E.requestedLanguages(turn.text || "") : new Set();
+  const target = turn?.target || cfg?.default_language || "en";
+  const advisories = [];
+  for (const [path, newText, oldText] of edits) {
+    const hits = E.checkArtifact(newText, { oldText, path, allowed });
+    if (!hits.length) continue;
+    debug("artifact", path || "<doc>", hits.map((h) => `${h[0]}:${h[1]}`).join(","));
+    if (opts.logPath && (mode === "log" || cfg?.log)) writeArtifactLog(opts.logPath, opts.sessionId, path, hits);
+    if (mode === "warn") {
+      const msg = E.artifactFeedback(hits, path, target);
+      if (msg) advisories.push(msg);
+    }
+  }
+  return advisories.join("\n\n");
 }

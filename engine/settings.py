@@ -25,6 +25,7 @@ DEFAULTS = {
     "mark": False,              # put ⚠ after a leak neither the model nor the rules could fix
                                 #   (default: leave it as written)
     "log": False,               # write hit snippets (not whole answers) to a local log file
+    "artifact_check": "off",    # "off" | "log" | "warn": check edited files for mixed scripts
 }
 
 
@@ -65,6 +66,8 @@ def load(paths, inline=None):
         cfg["stop_action"] = "rewrite"
     if cfg["local_fix"] not in ("fallback", "first"):
         cfg["local_fix"] = "fallback"
+    if cfg["artifact_check"] not in ("off", "log", "warn"):
+        cfg["artifact_check"] = "off"
     cfg["rewrite_model"] = cfg["rewrite_model"].strip() if isinstance(cfg["rewrite_model"], str) else ""
     cfg["default_language"] = normalize_language(cfg["default_language"])
     for k in ("rewrite", "hold_stream", "tool_reminder", "mark", "log"):

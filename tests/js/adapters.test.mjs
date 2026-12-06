@@ -1,8 +1,8 @@
 // Adapter tests with fake hosts: node --test tests/js/
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import piExt, { _setAiForTests, _agentDirs } from "../../js/pi-extension.mjs";
 import openclaw from "../../js/openclaw.mjs";
@@ -1138,4 +1138,92 @@ test("user words: a pasted block is allowed in its own turn only; the user's own
   t = turns.get("pw");
   assert.deepEqual(E.leaks("gufo 설정을 고쳤습니다.", opts(t)), []);
   assert.ok(E.leaks("connection 설정을 고쳤습니다.", opts(t)).some((h) => h[1] === "connection"));
+});
+
+test("artifact check: checkArtifact, extractArtifactEdits, and loadSettings validation", () => {
+  assert.equal(loadSettings([]).artifact_check, "off");
+  assert.equal(loadSettings([], { artifact_check: "log" }).artifact_check, "log");
+  assert.equal(loadSettings([], { artifact_check: "warn" }).artifact_check, "warn");
+  assert.equal(loadSettings([], { artifact_check: "invalid" }).artifact_check, "off");
+
+  const docHits = E.checkArtifact(
+    "이 기능은 데이터를 处理합니다.\n\n| 한국어 | 処理 | English |\n|---|---|---|\n| 정상 | 正常 데이터 | clean |\n\n내정(内定) → 채용(採用)",
+    { path: "README.md" },
+  );
+  assert.deepEqual(docHits.map((h) => [h[0], h[1]]), [["artifact-doc", "处理"], ["artifact-doc", "正常"]]);
+
+  const codeHits = E.checkArtifact(
+    "// 기존 处理\n// 데이터를 保存한다\nconst tmpl = `값 ${x}을 確認한다`;\nconst ok = \"こんにちは\";",
+    { oldText: "// 기존 处理", path: "app.ts" },
+  );
+  assert.deepEqual(codeHits.map((h) => [h[0], h[1]]), [["artifact-comment", "保存"], ["artifact-string", "確認"]]);
+
+  assert.deepEqual(E.extractArtifactEdits("Write", { file_path: "a.py", content: "x = 1" }), [["a.py", "x = 1", ""]]);
+  assert.deepEqual(
+    E.extractArtifactEdits("apply_patch", "*** Begin Patch\n*** Update File: f.md\n@@\n-a\n+b 处理\n*** End Patch"),
+    [["f.md", "b 处理", "a"]],
+  );
+  assert.deepEqual(E.extractArtifactEdits("Bash", { command: "echo hi" }), []);
+});
+
+test("opencode v2 & dsh: artifact_check log vs warn modes", async () => {
+  const ocDir = mkdtempSync(join(tmpdir(), "pl-oc-"));
+  const dshDir = mkdtempSync(join(tmpdir(), "pl-dsh-"));
+  const prevOc = process.env.OPENCODE_CONFIG_DIR;
+  const prevDsh = process.env.DSH_HOME;
+  process.env.OPENCODE_CONFIG_DIR = ocDir;
+  process.env.DSH_HOME = dshDir;
+  try {
+    const ocLog = await fakeOpenCode({ artifact_check: "log", tool_reminder: false });
+    await ocLog.sessionHooks.prompt[0]({ sessionID: "oc-art1", prompt: { text: "고쳐줘" } });
+    const rLog = {
+      tool: "edit",
+      sessionID: "oc-art1",
+      status: "completed",
+      args: { file_path: "a.py", old_string: "x", new_string: "# 데이터를 处理한다" },
+      result: { content: "ok" },
+    };
+    await ocLog.toolHooks["execute.after"][0](rLog);
+    assert.equal(rLog.result.content, "ok");
+    assert.match(readFileSync(join(ocDir, "pure-language.log"), "utf8"), /\[a\.py\] artifact-comment\t处理/);
+
+    const ocWarn = await fakeOpenCode({ artifact_check: "warn", tool_reminder: false });
+    await ocWarn.sessionHooks.prompt[0]({ sessionID: "oc-art2", prompt: { text: "고쳐줘" } });
+    const rWarn = {
+      tool: "edit",
+      sessionID: "oc-art2",
+      status: "completed",
+      args: { file_path: "a.py", old_string: "x", new_string: "# 데이터를 处理한다" },
+      result: { content: "ok" },
+    };
+    await ocWarn.toolHooks["execute.after"][0](rWarn);
+    assert.match(rWarn.result.content, /`a\.py`/);
+    assert.match(rWarn.result.content, /`处理`/);
+
+    const dshWarn = fakeDshHost({ artifact_check: "warn", tool_reminder: false }, { sessionId: "dsh-art" });
+    dshWarn.emitInbox(dshWarn.userMsg("고쳐줘"));
+    const postRes = await dshWarn.runPostTool(
+      { agent: dshWarn.agent, name: "write", arguments: { file_path: "b.md", content: "여기는 处理입니다." } },
+      { isError: false, content: [{ type: "text", text: "ok" }] },
+    );
+    assert.equal(postRes.additionalContexts.length, 1);
+    assert.match(postRes.additionalContexts[0].content[0].text, /`b\.md`/);
+    assert.match(postRes.additionalContexts[0].content[0].text, /`处理`/);
+
+    const dshLog = fakeDshHost({ artifact_check: "log", tool_reminder: false }, { sessionId: "dsh-art-log" });
+    dshLog.emitInbox(dshLog.userMsg("고쳐줘"));
+    const postLog = await dshLog.runPostTool(
+      { agent: dshLog.agent, name: "write", arguments: { file_path: "b.md", content: "여기는 处理입니다." } },
+      { isError: false, content: [{ type: "text", text: "ok" }] },
+    );
+    assert.equal(postLog.additionalContexts, undefined);
+    assert.match(readFileSync(join(dshDir, "pure-language.log"), "utf8"), /\[b\.md\] artifact-doc\t处理/);
+  } finally {
+    if (prevOc === undefined) delete process.env.OPENCODE_CONFIG_DIR;
+    else process.env.OPENCODE_CONFIG_DIR = prevOc;
+    if (prevDsh === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDsh;
+    rmSync(ocDir, { recursive: true, force: true });
+    rmSync(dshDir, { recursive: true, force: true });
+  }
 });

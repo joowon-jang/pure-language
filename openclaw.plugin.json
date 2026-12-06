@@ -2,7 +2,7 @@
   "id": "pure-language",
   "name": "Pure Language",
   "description": "Keeps every answer in the conversation's language: no stray foreign words or characters.",
-  "version": "0.3.10",
+  "version": "0.3.11",
   "categories": [
     "other"
   ],
@@ -118,6 +118,14 @@
       },
       "mark": {
         "type": "boolean"
+      },
+      "artifact_check": {
+        "type": "string",
+        "enum": [
+          "off",
+          "log",
+          "warn"
+        ]
       }
     }
   },

@@ -1,5 +1,5 @@
 name: pure-language
-version: "0.3.10"
+version: "0.3.11"
 description: Keep every answer in one language - picks the target from the user's command or message (54 languages) and fixes words and characters leaking in from other languages
 author: joowon-jang
 license: MIT
@@ -61,3 +61,9 @@ config_schema:
     default: false
     label: Log leak snippets
     description: Write short leak snippets (never whole answers) to $HERMES_HOME/logs/pure-language.log
+  artifact_check:
+    type: str
+    choices: [off, log, warn]
+    default: off
+    label: Artifact mixed-script check
+    description: "off: do not inspect edited files; log: record suspected mixed-script leaks in edited files without notifying the model; warn: also attach a short advisory to the model"

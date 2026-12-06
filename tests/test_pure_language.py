@@ -2094,5 +2094,201 @@ class StateFileOnWindows(unittest.TestCase):
         self.assertEqual(os.listdir(self.dir), [])
 
 
+class ArtifactCheck(unittest.TestCase):
+    def test_doc_mixed_script_and_exemptions(self):
+        # Mixed-script leak in Korean prose is caught; code block, inline code, URL, path, gloss, quote, table stay clean
+        doc = (
+            "---\ntitle: 处理\n---\n"
+            "이 문서는 데이터를 处理합니다.\n\n"
+            "내정 취소(内定取消し)와 처리(处理) 및 \"日本語の例\" 그리고 `处理`와 https://example.com/处理 참고.\n\n"
+            "```py\n# 데이터를 处理한다\n```\n\n"
+            "| 한국어 | 処理 | English |\n|---|---|---|\n| 정상 | 正常 데이터 | clean |\n\n"
+            "내정(内定) → 채용(採用) <-> 保留\n"
+        )
+        hits = E.check_artifact(doc, path="README.md")
+        self.assertEqual([(h[0], h[1]) for h in hits], [("artifact-doc", "处理"), ("artifact-doc", "正常")])
+        self.assertEqual(E.check_artifact("처리(데이터를 处理한다)는 잘못입니다.", path="docs.md")[0][1], "处理")
+
+    def test_code_comments_strings_and_exemptions(self):
+        py = (
+            "# -*- coding: utf-8 -*-\n"
+            "#!/usr/bin/env python3\n"
+            "# 설정을 处理합니다.\n"
+            "\"\"\"단일 줄 处理 docstring\"\"\"\n"
+            "re.compile(r\"处理\")\n"
+            "msg = '로그를 Сохранить했습니다'\n"
+            "ok = 'こんにちは'\n"
+        )
+        hits = E.check_artifact(py, path="mod.py")
+        self.assertEqual([(h[0], h[1]) for h in hits], [
+            ("artifact-comment", "处理"),
+            ("artifact-string", "处理"),
+            ("artifact-string", "Сохранить"),
+        ])
+        js = "// 데이터를 处理한다\nconst tmpl = `값 ${x}을 保存한다`;\nconst ok = \"こんにちは\";\n"
+        self.assertEqual([(h[0], h[1]) for h in E.check_artifact(js, path="app.ts")], [
+            ("artifact-comment", "处理"),
+            ("artifact-string", "保存"),
+        ])
+        sql = "-- 쿼리 处理 주석\nSELECT '결과를 保存했습니다';"
+        self.assertEqual([(h[0], h[1]) for h in E.check_artifact(sql, path="q.sql")], [
+            ("artifact-comment", "处理"),
+            ("artifact-string", "保存"),
+        ])
+        html = "<!-- 문서를 处理합니다 -->\n<div>정상</div>"
+        self.assertEqual([(h[0], h[1]) for h in E.check_artifact(html, path="index.html")], [
+            ("artifact-comment", "处理"),
+        ])
+        jsn = '{"ko": "저장", "ja": "保存", "err": "데이터를 处理하지 못했습니다"}'
+        self.assertEqual([(h[0], h[1]) for h in E.check_artifact(jsn, path="locales.json")], [
+            ("artifact-string", "处理"),
+        ])
+        # Greek math/SI variables and C/English prose
+        self.assertEqual(E.check_artifact("// Δt = 5μs, α와 β는 정상이며 Ω는 저항입니다.", path="math.c"), [])
+        self.assertEqual(
+            [h[1] for h in E.check_artifact("// This parser handles configuration files safely without 修改 anything.", path="en.ts")],
+            ["修改"],
+        )
+        # Japanese with simplified Chinese character vs valid JIS kanji
+        self.assertEqual(
+            [h[1] for h in E.check_artifact("// データを处理します\n// 日本の学校で議論します", path="ja.js")],
+            ["处理"],
+        )
+        # Allowed requested language unglued vs glued
+        self.assertEqual(E.check_artifact("// 한국어와 日本語 를 따로 씁니다.", path="mix.js", allowed={"ja"}), [])
+        self.assertEqual([h[1] for h in E.check_artifact("// 日本語를 씁니다.", path="mix.js", allowed={"ja"})], ["日本語"])
+        # Lockfiles, minified, and unknown extensions are skipped
+        self.assertEqual(E.check_artifact("// 데이터를 处理한다", path="bundle.min.js"), [])
+        self.assertEqual(E.check_artifact("// 데이터를 处理한다", path="package-lock.json"), [])
+        self.assertEqual(E.check_artifact("// 데이터를 处理한다", path="image.png"), [])
+
+    def test_old_text_diff_and_extract_edits(self):
+        old = "// 기존 데이터 处理 라인"
+        new = "// 기존 데이터 处理 라인\n// 새 데이터 保存 라인"
+        self.assertEqual([(h[0], h[1]) for h in E.check_artifact(new, old_text=old, path="a.js")], [
+            ("artifact-comment", "保存"),
+        ])
+        self.assertEqual(E.extract_artifact_edits("Write", {"file_path": "a.py", "content": "x = 1"}), [("a.py", "x = 1", "")])
+        self.assertEqual(E.extract_artifact_edits("Edit", {"file_path": "a.ts", "old_string": "a", "new_string": "b"}), [("a.ts", "b", "a")])
+        self.assertEqual(
+            E.extract_artifact_edits("MultiEdit", {"file_path": "b.ts", "edits": [{"old_string": "x", "new_string": "y"}, {"file_path": "c.py", "new_string": "z"}]}),
+            [("b.ts", "y", "x"), ("c.py", "z", "")],
+        )
+        self.assertEqual(E.extract_artifact_edits("NotebookEdit", {"notebook_path": "nb.ipynb", "new_source": "# 주석 处理"}), [("nb.ipynb", "# 주석 处理", "")])
+        patch = "*** Begin Patch\n*** Update File: foo.py\n@@\n-old\n+new 处理\n*** Add File: bar.md\n+hello\n*** End Patch"
+        self.assertEqual(E.extract_artifact_edits("apply_patch", patch), [("foo.py", "new 处理", "old"), ("bar.md", "hello", "")])
+        self.assertEqual(E.extract_artifact_edits("Read", {"file_path": "a.py", "content": "x"}), [])
+
+    def test_settings_validation(self):
+        self.assertEqual(S.load([])["artifact_check"], "off")
+        self.assertEqual(S.load([], inline={"artifact_check": "log"})["artifact_check"], "log")
+        self.assertEqual(S.load([], inline={"artifact_check": "warn"})["artifact_check"], "warn")
+        self.assertEqual(S.load([], inline={"artifact_check": "bogus"})["artifact_check"], "off")
+
+    def test_claude_and_codex_hook_modes(self):
+        import shutil
+        d, h = tempfile.mkdtemp(prefix="pl-artd-"), tempfile.mkdtemp(prefix="pl-arth-")
+        self.addCleanup(shutil.rmtree, d, True)
+        self.addCleanup(shutil.rmtree, h, True)
+        env = dict(os.environ, CLAUDE_PLUGIN_DATA=d, CLAUDE_CONFIG_DIR=h)
+
+        def run_hook(ev, payload, extra_env=None):
+            e = dict(env, **(extra_env or {}))
+            p = subprocess.run([sys.executable, os.path.join(ROOT, "hooks", "run.py"), ev],
+                               input=json.dumps(payload).encode("utf-8"), capture_output=True, env=e, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+            out = p.stdout.decode("utf-8").strip()
+            return json.loads(out) if out else None
+
+        def set_cfg(cfg):
+            with open(os.path.join(h, "pure-language.json"), "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh)
+
+        # Default off: silent, no log
+        set_cfg({"default_language": "ko"})
+        run_hook("prompt", {"session_id": "a1", "prompt": "코드 고쳐줘"})
+        self.assertIsNone(run_hook("tool", {
+            "session_id": "a1", "tool_name": "Write",
+            "tool_input": {"file_path": "app.py", "content": "# 데이터를 处理한다"},
+        }))
+        self.assertFalse(os.path.exists(os.path.join(h, "pure-language.log")))
+
+        # log mode (even with log=False and tool_reminder=False): logs, emits nothing
+        set_cfg({"default_language": "ko", "artifact_check": "log", "log": False, "tool_reminder": False})
+        self.assertIsNone(run_hook("tool", {
+            "session_id": "a1", "tool_name": "Write",
+            "tool_input": {"file_path": "app.py", "content": "# 데이터를 处理한다"},
+        }))
+        with open(os.path.join(h, "pure-language.log"), encoding="utf-8") as fh:
+            log_text = fh.read()
+        self.assertIn("[app.py] artifact-comment\t处理", log_text)
+
+        # warn mode: emits non-forcing advisory, respects old_string and requested_languages
+        set_cfg({"default_language": "ko", "artifact_check": "warn"})
+        run_hook("prompt", {"session_id": "a2", "prompt": "일본어로 예시 주석 써줘"})
+        self.assertIsNone(run_hook("tool", {
+            "session_id": "a2", "tool_name": "Edit",
+            "tool_input": {"file_path": "a.js", "old_string": "// 기존 处理", "new_string": "// 기존 处理\n// 한국어와 日本語 를 따로 씁니다."},
+        }))
+        res = run_hook("tool", {
+            "session_id": "a2", "tool_name": "Edit",
+            "tool_input": {"file_path": "a.js", "old_string": "x", "new_string": "// 데이터를 处理한다"},
+        })
+        self.assertEqual(res["hookSpecificOutput"]["hookEventName"], "PostToolUse")
+        self.assertIn("`a.js`", res["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("`处理`", res["hookSpecificOutput"]["additionalContext"])
+
+        # Codex apply_patch end-to-end
+        ch = tempfile.mkdtemp(prefix="pl-artc-")
+        self.addCleanup(shutil.rmtree, ch, True)
+        with open(os.path.join(ch, "pure-language.json"), "w", encoding="utf-8") as fh:
+            json.dump({"default_language": "ko", "artifact_check": "warn"}, fh)
+        cenv = dict(os.environ, PLUGIN_DATA=d, CODEX_HOME=ch, PLUGIN_ROOT=ROOT)
+        run_hook("prompt", {"session_id": "cx", "turn_id": "t1", "prompt": "고쳐줘"}, cenv)
+        cres = run_hook("tool", {
+            "session_id": "cx", "turn_id": "t1", "tool_name": "apply_patch",
+            "tool_input": "*** Begin Patch\n*** Update File: note.md\n@@\n-old\n+이 문장은 处理 문제입니다.\n*** End Patch",
+        }, cenv)
+        self.assertIn("`note.md`", cres["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("`处理`", cres["hookSpecificOutput"]["additionalContext"])
+
+    def test_hermes_artifact_check_log_and_warn(self):
+        import shutil
+        d = tempfile.mkdtemp(prefix="pl-hart-")
+        self.addCleanup(shutil.rmtree, d, True)
+        saved = (H._hermes_home, dict(H._CFG._override))
+        try:
+            H._hermes_home = lambda: d
+            H._CFG._override.clear()
+            H._CFG["default_language"] = "ko"
+            H._CFG["artifact_check"] = "log"
+            H._CFG["log"] = False
+            H._on_pre_llm(session_id="ha", user_message="고쳐줘", turn_id="HA1")
+            H._on_post_tool(tool_name="write_file", result="ok", session_id="ha", turn_id="HA1",
+                            tool_input={"path": "doc.md", "content": "여기는 处理 설명입니다."})
+            self.assertTrue(os.path.exists(os.path.join(d, "logs", "pure-language.log")))
+            log_out = H._on_tool_result(tool_name="write_file", result="ok", session_id="ha", turn_id="HA1")
+            self.assertNotIn("doc.md", log_out or "")
+            self.assertNotIn("处理", log_out or "")
+
+            H._CFG["artifact_check"] = "warn"
+            H._CFG["tool_reminder"] = False
+            H._on_post_tool(tool_name="write_file", result="ok", session_id="ha", turn_id="HA1",
+                            tool_input={"path": "doc.md", "content": "여기는 处理 설명입니다."})
+            out = H._on_tool_result(tool_name="write_file", result="ok", session_id="ha", turn_id="HA1")
+            self.assertIn("`doc.md`", out)
+            self.assertIn("`处理`", out)
+        finally:
+            H._hermes_home = saved[0]
+            H._CFG._override.clear()
+            H._CFG._override.update(saved[1])
+            H._STATE.pop(("turn", "HA1"), None)
+
+    def test_self_audit_readmes_zero_false_positives(self):
+        for name in ("README.md", "README.ko.md"):
+            with open(os.path.join(ROOT, name), encoding="utf-8") as fh:
+                self.assertEqual(E.check_artifact(fh.read(), path=name), [], name)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

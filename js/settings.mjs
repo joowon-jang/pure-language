@@ -17,6 +17,7 @@ export const DEFAULTS = {
   stream_buffer: true,    // DeepSeek Harness: buffer each text block in llm/stream so leaks are fixed before display
   mark: false,            // put ⚠ after a leak neither the model nor the rules could fix (default: leave as written)
   log: false,             // reserved; the JavaScript adapters do not write logs
+  artifact_check: "off",  // "off" | "log" | "warn": check edited files for mixed scripts
 };
 
 /** Merge JSON files (later wins) and an inline object over DEFAULTS. */
@@ -47,6 +48,9 @@ export function loadSettings(paths = [], inline = null) {
   if (typeof cfg.rewrite_model !== "string") cfg.rewrite_model = "";
   if (cfg.stop_action !== "rewrite" && cfg.stop_action !== "off") cfg.stop_action = "rewrite";
   if (cfg.local_fix !== "fallback" && cfg.local_fix !== "first") cfg.local_fix = "fallback";
+  if (cfg.artifact_check !== "off" && cfg.artifact_check !== "log" && cfg.artifact_check !== "warn") {
+    cfg.artifact_check = "off";
+  }
   for (const k of ["rewrite", "tool_reminder", "stream_buffer", "mark", "log"]) {
     if (typeof cfg[k] !== "boolean") cfg[k] = DEFAULTS[k];
   }

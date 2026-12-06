@@ -11,7 +11,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { loadSettings } from "./settings.mjs";
-import { Turns, toolText, makeRewriter, parseLines, cleanAnswer, feedback, worthAsking, wholeHits, debug, displayText } from "./common.mjs";
+import { Turns, toolText, checkToolArtifacts, makeRewriter, parseLines, cleanAnswer, feedback, worthAsking, wholeHits, debug, displayText } from "./common.mjs";
 
 // The hosts resolve their own packages only for literal import specifiers, so each
 // name is spelled out (a loop over a list of names fails to resolve).
@@ -217,7 +217,11 @@ export default function pureLanguage(pi) {
   });
 
   pi.on("tool_result", async (event, ctx) => {
-    turns.addTool(sessionOf(ctx), toolText([event.content, event.details, event.result]).join("\n"));
+    const sid = sessionOf(ctx);
+    turns.addTool(sid, toolText([event.content, event.details, event.result]).join("\n"));
+    const dirs = _agentDirs(isOmp());
+    checkToolArtifacts(event?.toolName || event?.name, event?.input ?? event?.args ?? event?.arguments,
+      turns.get(sid), cfg, { sessionId: sid, logPath: join(dirs[dirs.length - 1], "pure-language.log") });
   });
 
   async function fix(message, ctx) {
