@@ -114,6 +114,20 @@ TEXTS.append("검토 결과입니다.\n- **Two notifications for one failure.** 
              "My change did not add the second one.\nMy change did not add the second notification at all.")
 TEXTS.append("참고: 방금 등록이 한 번 막혔어 — 캘린더库里 의존 패키지를 크론 실행 환경이 못 찾았거든. "
              "스크립트에 경로를 박아서 다시는 안 Suchように 고쳐놨으니 다음부터는 그냥 등록돼.")
+TEXTS.extend([
+    "हे खूप छान आहे आणि सोपे नाही",
+    "Энэ яаж ажилладаг вэ? Өдөр бүр.",
+    "Энэ бол сайн байна",
+    "Бұл менің кітабым, қалайсыз? Және бұл өте жақсы.",
+    "Привіт, як справи? Це дуже важливе питання.",
+])
+MSGS.extend([
+    ["이 코드 왜 안 돼?\n\n```python\n# This function computes the total score\ndef compute_total(items):\n    return sum(items)\n```",
+     "이 설정 파일 봐줘\n\n```yaml\ndescription: keeps every answer in one language\n```"],
+    ["> 先日はありがとうございました。\n\n> ご検討のほどよろしくお願いいたします。\n\ncontinue"],
+    ["```\nfoo bar baz\n\nqux quux\n```\ncontinue"],
+    ["앞으로는 영어로 대답해줘", "이번에는 한국어로 답해줘", "연봉 협상 팁 알려줘"],
+])
 
 TARGET_SETS = [("ko", ["ko"]), ("ko", ["ko", "ja"]), ("ko", ["ko", "en"]), ("en", ["en"]),
                ("ja", ["ja"]), ("zh", ["zh"]), ("fr", ["fr"]), ("de", ["de"]), ("ru", ["ru"]), ("uk", ["uk"])]
@@ -182,6 +196,21 @@ def builtin_cases():
     for tgt in ("ko", "en", "ja", "zh", "fr"):
         cases.append({"op": "artifact_feedback", "hits": fb_hits, "path": "src/a.py", "target": tgt})
         cases.append({"op": "artifact_feedback", "hits": fb_hits, "path": "", "target": tgt})
+    for ctx in ("", "My change did not add the second notification at all."):
+        cases.append({
+            "op": "foreign_sentences",
+            "text": "검토 결과입니다. 확인을 마쳤습니다.\nMy change did not add the second notification at all.",
+            "target": "ko",
+            "allowed": ["ko"],
+            "context": ctx,
+        })
+        cases.append({
+            "op": "foreign_sentences",
+            "text": "설명은 `very/long/path/to/configuration/settings/file.yaml`에 있습니다. My change did not add the second notification at all.",
+            "target": "ko",
+            "allowed": ["ko"],
+            "context": ctx,
+        })
     return cases
 
 
@@ -239,6 +268,10 @@ def py_run(c):
         return [list(e) for e in E.extract_artifact_edits(c.get("tool_name", ""), c.get("tool_input"))]
     if c["op"] == "artifact_feedback":
         return E.artifact_feedback(c.get("hits") or [], path=c.get("path", ""), target=c.get("target", "ko"))
+    if c["op"] == "foreign_sentences":
+        return [list(h) for h in E.foreign_sentence_hits(c["text"], target=c["target"],
+                                                          allowed=frozenset(c["allowed"]),
+                                                          context=c.get("context", ""))]
     return None
 
 

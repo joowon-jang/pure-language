@@ -23,11 +23,13 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 
 log = logging.getLogger(__name__)
 
 _REWRITE_CACHE = {}         # (target, allowed, line) -> rewritten line
+_CACHE_LOCK = threading.Lock()
 _CACHE_MAX = 500
 
 _GUARD = (
@@ -465,16 +467,18 @@ def _latin_lang(text):
 
 def _cyrillic_info(text):
     t = text.lower()
-    if re.search("[іїєґ]", t):
+    if re.search("[їєґ]", t):
         return "uk", True, {}
-    if re.search("[әғқңөұүһі]", t):
+    if re.search("[әғқңұһ]", t):
         return "kk", True, {}
-    if re.search("[өү]", t):
-        return "mn", True, {}
     if re.search("[ђћџљњј]", t):
         return "sr", True, {}
     ws = set(re.findall(r"[\u0400-\u04FF]+", t))
-    scores = {l: len(ws & _STOP[l]) for l in ("ru", "bg", "uk", "sr")}
+    scores = {l: len(ws & _STOP[l]) for l in ("ru", "bg", "uk", "sr", "kk", "mn")}
+    if re.search("[өү]", t):
+        return ("kk" if scores["kk"] > scores["mn"] else "mn"), True, scores
+    if "і" in t:
+        return ("kk" if scores["kk"] > scores["uk"] else "uk"), True, scores
     best = max(scores, key=scores.get)
     return (best if scores[best] else "ru"), False, scores
 
@@ -509,7 +513,7 @@ def detect_language(text):
         if top_script == "arabic":
             return _arabic_lang(t)
         if top_script == "devanagari":
-            if re.search(r"\b(आहे|आणि|नाही)\b", t): return "mr"
+            if re.search(r"(?<![\u0900-\u097FA-Za-z0-9_])(आहे|आणि|नाही)(?![\u0900-\u097FA-Za-z0-9_])", t): return "mr"
             if re.search(r"(छ|हुन्छ|गर्नु)", t) and not re.search("है", t): return "ne"
             return "hi"
         return _SCRIPT_DEFAULT[top_script]
@@ -518,13 +522,33 @@ def detect_language(text):
     return None
 
 
+def _code_lines(lines):
+    """Indexes of lines inside fenced or indented code blocks."""
+    out, fence = set(), None
+    for i, raw in enumerate(lines):
+        line = raw[:-1] if raw.endswith("\r") else raw
+        if fence is not None:
+            out.add(i)
+            m = _FENCE_CLOSE_RE.match(line)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
+                fence = None
+            continue
+        m = _FENCE_OPEN_RE.match(line)
+        if m and (m.group(1)[0] == "~" or "`" not in m.group(2)):
+            out.add(i)
+            fence = (m.group(1)[0], len(m.group(1)))
+        elif _INDENT_CODE_RE.match(line):
+            out.add(i)
+    return out
+
+
 def _instruction_language(msg):
     """(language, rest) of the user's own sentences: the last real line decides, so a
     pasted foreign block followed by a question in another language works. `rest`
     is the remaining text (pasted / quoted material), used to allow those languages."""
     raw = [l for l in (msg or "").splitlines() if l.strip()]
-    tech = technical_lines(raw) | _paste_lines(raw)
-    prose = [i for i, l in enumerate(raw) if i not in tech and not l.lstrip().startswith(">")]
+    skip = technical_lines(raw) | _paste_lines(raw) | _code_lines(raw)
+    prose = [i for i, l in enumerate(raw) if i not in skip and not l.lstrip().startswith(">")]
     for idx in reversed(prose[-3:]):
         line = raw[idx]
         lang = detect_language(line)
@@ -1455,10 +1479,21 @@ def _sentences(line):
     return out
 
 
+def _cache_has(key):
+    with _CACHE_LOCK:
+        return key in _REWRITE_CACHE
+
+
+def _cache_get(key):
+    with _CACHE_LOCK:
+        return _REWRITE_CACHE.get(key)
+
+
 def _cache_put(key, value):
-    if key not in _REWRITE_CACHE and len(_REWRITE_CACHE) >= _CACHE_MAX:
-        _REWRITE_CACHE.pop(next(iter(_REWRITE_CACHE)))
-    _REWRITE_CACHE[key] = value
+    with _CACHE_LOCK:
+        if key not in _REWRITE_CACHE and len(_REWRITE_CACHE) >= _CACHE_MAX:
+            _REWRITE_CACHE.pop(next(iter(_REWRITE_CACHE)), None)
+        _REWRITE_CACHE[key] = value
 
 
 def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=frozenset(), user_text="",
@@ -1505,8 +1540,15 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
         s = s.strip()
         return bool(s) and s not in context and wrong_language(s, target, allowed, min_letters=12) is not None
 
+    def foreign_in_line(s):
+        if foreign(s):
+            return True
+        if len(s) > 80 and not s.lstrip().startswith("|"):
+            return any(foreign(s[a:b]) for a, b in _sentences(s))
+        return False
+
     base_needs = (lambda r: r.unresolved or any(h[0] != "cjk-gloss" for h in r.hits)) if model_all else (lambda r: r.unresolved)
-    needs = (lambda r, s="": base_needs(r) or foreign(s)) if model_all else (lambda r, s="": base_needs(r))
+    needs = (lambda r, s="": base_needs(r) or foreign_in_line(s)) if model_all else (lambda r, s="": base_needs(r))
     hits, pending, split_parts = pre_hits, [], {}
     for i in range(0, len(parts), 2):
         lines = parts[i].split("\n")
@@ -1536,7 +1578,7 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
                         units.append((a, b))
             plans.append(units or [(0, len(orig))])
         todo = [orig[a:b] for (_, _, orig, _), units in zip(pending, plans) for a, b in units]
-        todo = [u for u in dict.fromkeys(todo) if ck(u) not in _REWRITE_CACHE][:max(1, int(max_lines))]
+        todo = [u for u in dict.fromkeys(todo) if not _cache_has(ck(u))][:max(1, int(max_lines))]
         answered = rewrite and rewriter is not None   # the model answered: a second try may help
         elapsed = 0.0
         if todo and answered:
@@ -1553,7 +1595,7 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
                     _cache_put(ck(o), g)
 
         def accepted(o, whole):
-            g = _REWRITE_CACHE.get(ck(o))
+            g = _cache_get(ck(o))
             g = (g if whole else (g or "").strip()) if g and g.strip() else None
             if g is not None and g != o and not any(
                     h[0].endswith("mark") for h in _clean_line(g, exempt, user_cjk, final=True, **kw).hits) \
@@ -1580,7 +1622,7 @@ def clean(text, user_words=(), user_cjk=(), rewrite=True, target="ko", allowed=f
                         left = [o.strip()]            # a sentence in another language: all of it
                     if left and MARK_OPEN not in o and MARK_CLOSE not in o:
                         m = _mark_words(o, left)
-                        if ck(m) not in _REWRITE_CACHE:   # tried before: do not ask again
+                        if not _cache_has(ck(m)):   # tried before: do not ask again
                             again[o] = m
             again = dict(list(again.items())[:max(1, int(max_lines))])
             if again:
@@ -1640,6 +1682,41 @@ def write_log(path, session_id, hits):
         log.warning("pure-language: log write failed: %s", exc)
 
 
+def foreign_sentence_hits(text, target="ko", allowed=frozenset(), user_text="", context=""):
+    """Sentences wholly in another language inside a reply in the target (not quoted from context)."""
+    allowed = frozenset(allowed or ())
+    if wrong_language(text, target, allowed):
+        return []
+    full_ctx = (user_text or "") + "\n" + (context or "")
+
+    def is_foreign(s):
+        s = s.strip()
+        return bool(s) and s not in full_ctx and wrong_language(s, target, allowed, min_letters=12) is not None
+
+    hits = []
+    parts = _split_code_blocks(text or "")
+    for i in range(0, len(parts), 2):
+        lines = parts[i].split("\n")
+        bodies = [l[:-1] if l.endswith("\r") else l for l in lines]
+        tech = technical_lines(bodies)
+        for j, body in enumerate(bodies):
+            if j in tech or not body.strip():
+                continue
+            if is_foreign(body):
+                hits.append(("foreign-rewrite", body.strip()[:60], body.strip()[:60]))
+            elif len(body) > 80 and not body.lstrip().startswith("|"):
+                for a, b in _sentences(body):
+                    sent = body[a:b]
+                    if is_foreign(sent):
+                        hits.append(("foreign-rewrite", sent.strip()[:60], body.strip()[:60]))
+    return hits
+
+
+def has_foreign_sentence(text, target="ko", allowed=frozenset(), user_text="", context=""):
+    """True when ``text`` contains a prose line or sentence wholly in another language."""
+    return bool(foreign_sentence_hits(text, target=target, allowed=allowed, user_text=user_text, context=context))
+
+
 def leaks(text, user_words=(), user_cjk=(), target="ko", allowed=frozenset(), user_text="", context=""):
     """Hits for a finished answer without rewriting anything (CLI adapters)."""
     _, hits = clean(text, user_words, user_cjk, rewrite=False, target=target,
@@ -1659,14 +1736,12 @@ def resolve_turn(memo, session_id, msg, default="en"):
     msg = strip_host_notes(msg)
     prose = _strip_noise(msg)
     full = _find_cmd(_FULL_CMD, prose, commands_only=True)
-    if full and not _ONCE_RE.search(msg):
+    once = bool(full) and bool(_ONCE_RE.search(prose))
+    if full and not once:
         _sticky[key] = full[-1]
     part = set(_find_cmd(_PART_CMD, prose, partial=True))
-    once = bool(full) and bool(_ONCE_RE.search(msg))
-    if once:
-        _sticky.pop(key, None)
     inst, rest = _instruction_language(msg)
-    if inst and inst != (_last.get(key) or default) and _short_latin(msg, rest):
+    if inst and inst != (_last.get(key) or default) and _LANG_SCRIPT.get(inst) == "latin" and _short_latin(prose):
         inst = None   # "continue", "ok", "go on": a short English word does not switch the language
     if full:
         target = full[-1]
@@ -1695,11 +1770,9 @@ def resolve_turn(memo, session_id, msg, default="en"):
     return target, frozenset(allowed), skip
 
 
-def _short_latin(msg, rest):
-    own = msg.replace(rest, "") if rest else msg
-    words = re.findall(r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF']+", own)
-    return (len(words) <= 3 and sum(len(w) for w in words) < 25
-            and not any(ch.isalpha() and not (ord(ch) <= 0x24F or 0x1E00 <= ord(ch) <= 0x1EFF) for ch in own))
+def _short_latin(text):
+    words = re.findall(r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF']+", text or "")
+    return len(words) <= 3 and sum(len(w) for w in words) < 25
 
 
 # Said right after a progress note (the text between tool calls) came out in another language.

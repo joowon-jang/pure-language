@@ -330,17 +330,18 @@ function latinLang(text) {
 
 function cyrillicInfo(text) {
   const t = text.toLowerCase();
-  if (/[іїєґ]/.test(t)) return ["uk", true, {}];
-  if (/[әғқңөұүһі]/.test(t)) return ["kk", true, {}];
-  if (/[өү]/.test(t)) return ["mn", true, {}];
+  if (/[їєґ]/.test(t)) return ["uk", true, {}];
+  if (/[әғқңұһ]/.test(t)) return ["kk", true, {}];
   if (/[ђћџљњј]/.test(t)) return ["sr", true, {}];
   const ws = set(findAll(/[\u0400-\u04FF]+/, t).map((m) => m[0]));
   const scores = {};
-  for (const l of ["ru", "bg", "uk", "sr"]) {
+  for (const l of ["ru", "bg", "uk", "sr", "kk", "mn"]) {
     let n = 0;
     for (const w of ws) if (STOP[l].has(w)) n++;
     scores[l] = n;
   }
+  if (/[өү]/.test(t)) return [scores.kk > scores.mn ? "kk" : "mn", true, scores];
+  if (t.includes("і")) return [scores.kk > scores.uk ? "kk" : "uk", true, scores];
   const best = argmax(scores);
   return [scores[best] ? best : "ru", false, scores];
 }
@@ -366,7 +367,7 @@ export function detectLanguage(text) {
     if (top === "cyrillic") return cyrillicLang(t);
     if (top === "arabic") return arabicLang(t);
     if (top === "devanagari") {
-      if (/(?<![\u0900-\u097F\w])(आहे|आणि|नाही)(?![\u0900-\u097F\w])/.test(t)) return "mr";
+      if (/(?<![\u0900-\u097FA-Za-z0-9_])(आहे|आणि|नाही)(?![\u0900-\u097FA-Za-z0-9_])/.test(t)) return "mr";
       if (/(छ|हुन्छ|गर्नु)/.test(t) && !/है/.test(t)) return "ne";
       return "hi";
     }
@@ -376,11 +377,34 @@ export function detectLanguage(text) {
   return null;
 }
 
+function codeLines(lines) {
+  const out = new Set();
+  let fence = null;
+  lines.forEach((raw, i) => {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (fence !== null) {
+      out.add(i);
+      const m = FENCE_CLOSE_RE.exec(line);
+      if (m && m[1][0] === fence[0] && m[1].length >= fence[1]) fence = null;
+      return;
+    }
+    const m = FENCE_OPEN_RE.exec(line);
+    if (m && (m[1][0] === "~" || !m[2].includes("`"))) {
+      out.add(i);
+      fence = [m[1][0], m[1].length];
+    } else if (INDENT_CODE_RE.test(line)) {
+      out.add(i);
+    }
+  });
+  return out;
+}
+
 function instructionLanguage(msg) {
   const raw = splitlines(msg || "").filter((l) => strip(l));
-  const tech = technicalLines(raw);
-  for (const i of pasteLines(raw)) tech.add(i);
-  const prose = raw.map((_, i) => i).filter((i) => !tech.has(i) && !lstrip(raw[i]).startsWith(">"));
+  const skip = technicalLines(raw);
+  for (const i of pasteLines(raw)) skip.add(i);
+  for (const i of codeLines(raw)) skip.add(i);
+  const prose = raw.map((_, i) => i).filter((i) => !skip.has(i) && !lstrip(raw[i]).startsWith(">"));
   for (const idx of prose.slice(-3).reverse()) {
     const lang = detectLanguage(raw[idx]);
     if (lang) return [lang, [...raw.slice(0, idx), ...raw.slice(idx + 1)].join("\n")];
@@ -1284,9 +1308,16 @@ export async function clean(text, opts = {}) {
     s = strip(s);
     return Boolean(s) && !o.context.includes(s) && wrongLanguage(s, o.target, o.allowed, 12) !== null;
   };
+  const foreignInLine = (s) => {
+    if (foreign(s)) return true;
+    if (cpLen(s) > 80 && !lstrip(s).startsWith("|")) {
+      return sentences(s).some(([a, b]) => foreign(s.slice(a, b)));
+    }
+    return false;
+  };
   const half = (g) => sentences(g).some(([a, b]) => foreign(g.slice(a, b)));
   const baseNeeds = modelAll ? (r) => r.unresolved || r.hits.some((h) => h[0] !== "cjk-gloss") : (r) => r.unresolved;
-  const needs = modelAll ? (r, s = "") => baseNeeds(r) || foreign(s) : (r) => baseNeeds(r);
+  const needs = modelAll ? (r, s = "") => baseNeeds(r) || foreignInLine(s) : (r) => baseNeeds(r);
   const st = firstPass(text, o, !rewrite, needs);
   const { kw, exempt, hits, pending, splitParts } = st;
   if (pending.length) {
@@ -1404,6 +1435,40 @@ export function cleanLocal(text, opts = {}, final = true) {
   return { text: unmark(join_(st), opts.mark), hits: st.hits, unresolved: st.pending.length > 0, whole: null };
 }
 
+/** Sentences wholly in another language inside a reply in the target (not quoted from context). */
+export function foreignSentenceHits(text, opts = {}) {
+  const o = prepare(opts);
+  if (wrongLanguage(text, o.target, o.allowed)) return [];
+  const foreign = (s) => {
+    s = strip(s);
+    return Boolean(s) && !o.context.includes(s) && wrongLanguage(s, o.target, o.allowed, 12) !== null;
+  };
+  const hits = [];
+  const parts = splitCodeBlocks(text || "");
+  for (let i = 0; i < parts.length; i += 2) {
+    const lines = parts[i].split("\n");
+    const bodies = lines.map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+    const tech = technicalLines(bodies);
+    bodies.forEach((body, j) => {
+      if (tech.has(j) || !strip(body)) return;
+      if (foreign(body)) {
+        hits.push(["foreign-rewrite", head(strip(body), 60), head(strip(body), 60)]);
+      } else if (cpLen(body) > 80 && !lstrip(body).startsWith("|")) {
+        for (const [a, b] of sentences(body)) {
+          const sent = body.slice(a, b);
+          if (foreign(sent)) hits.push(["foreign-rewrite", head(strip(sent), 60), head(strip(body), 60)]);
+        }
+      }
+    });
+  }
+  return hits;
+}
+
+/** True when ``text`` contains a prose line or sentence wholly in another language. */
+export function hasForeignSentence(text, opts = {}) {
+  return foreignSentenceHits(text, opts).length > 0;
+}
+
 /** Hits for a finished answer without rewriting anything. */
 export function leaks(text, opts = {}) {
   return cleanLocal(text, opts, true).hits.filter((h) => h[0] !== "rewritten");
@@ -1431,15 +1496,9 @@ export function ownWords(msg) {
 const ONCE_RE = /이번(?:만|에는|엔)|이 질문(?:만|에는|은)|just (?:this|once)|this time|今回(?:だけ)?|这次|這次/i;
 
 /** Decide { target, allowed, skip } for this turn; ``memo`` persists between turns. */
-function shortLatin(msg, rest) {
-  const own = rest ? msg.split(rest).join("") : msg;
-  const words = own.match(/[A-Za-z\u00C0-\u024F\u1E00-\u1EFF']+/g) || [];
-  return words.length <= 3 && words.reduce((n, w) => n + w.length, 0) < 25 &&
-    ![...own].some((ch) => {
-      if (!/\p{L}/u.test(ch)) return false;
-      const cp = ch.codePointAt(0);
-      return !(cp <= 0x24f || (cp >= 0x1e00 && cp <= 0x1eff));
-    });
+function shortLatin(text) {
+  const words = (text || "").match(/[A-Za-z\u00C0-\u024F\u1E00-\u1EFF']+/g) || [];
+  return words.length <= 3 && words.reduce((n, w) => n + w.length, 0) < 25;
 }
 
 export function resolveTurn(memo, sessionId, msg, def = "en") {
@@ -1451,13 +1510,12 @@ export function resolveTurn(memo, sessionId, msg, def = "en") {
   msg = stripHostNotes(msg);
   const prose = stripNoise(msg);
   const full = findCmd(FULL_CMD, prose, true);
-  if (full.length && !ONCE_RE.test(msg)) sticky[key] = full[full.length - 1];
+  const once = full.length > 0 && ONCE_RE.test(prose);
+  if (full.length && !once) sticky[key] = full[full.length - 1];
   const part = set(findCmd(PART_CMD, prose, false, true));
-  const once = full.length > 0 && ONCE_RE.test(msg);
-  if (once) delete sticky[key];
   let [inst, rest] = instructionLanguage(msg);
   // "continue", "ok", "go on": a short English word does not switch the language
-  if (inst && inst !== (last[key] || def) && shortLatin(msg, rest)) inst = null;
+  if (inst && inst !== (last[key] || def) && LANG_SCRIPT[inst] === "latin" && shortLatin(prose)) inst = null;
   const target = full.length ? full[full.length - 1] : sticky[key] || inst || last[key] || def;
   if (!once) last[key] = target;
   const allowed = new Set([target, ...part]);

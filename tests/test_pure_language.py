@@ -1122,6 +1122,90 @@ class CliHooks(unittest.TestCase):
         self.assertEqual(out["hookSpecificOutput"]["displayContent"], "보통 일주일 걸립니다.\n")
         self.assertEqual([f for f in os.listdir(self.data) if f.endswith(".tmp")], [])
 
+    def test_display_rewrites_foreign_sentence_and_exempts_tool_quote(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude()}
+        self.run_hook("prompt", {"session_id": "df", "prompt_id": "p1", "prompt": "검토 결과 알려줘"}, env)
+        # First Korean batch keeps ds["acc"] predominantly Korean
+        self.assertIsNone(self._display("df", "검토 결과입니다. 확인을 마쳤습니다.\n", env))
+        # Standalone 12-39 letter English sentence delta triggers rewrite instead of early exit
+        out = self._display("df", "Everything passes and the review is done.\n", env, index=1)
+        self.assertEqual(out["hookSpecificOutput"]["displayContent"], "모두 통과했고 검토도 끝났습니다.\n")
+        # Verbatim tool quote of a foreign sentence is left untouched
+        tr = os.path.join(self.data, "df.jsonl")
+        with open(tr, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": "검토 결과 알려줘"}}, ensure_ascii=False) + "\n")
+            fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "content": "The build passed with no errors."}]}}) + "\n")
+        n_calls = len(self._calls())
+        qout = self.run_hook("display", {
+            "session_id": "df", "hook_event_name": "MessageDisplay",
+            "prompt_id": "p1", "turn_id": "t1", "message_id": "m1",
+            "index": 2, "final": True, "delta": "The build passed with no errors.\n",
+            "transcript_path": tr,
+        }, env)
+        self.assertIsNone(qout)
+        self.assertEqual(len(self._calls()), n_calls)
+
+    def test_display_concurrent_batches_preserve_latest_fence(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home,
+               "CLAUDE_CODE_EXECPATH": self._fake_claude(delay=1.2)}
+        self.run_hook("prompt", {"session_id": "cc", "prompt_id": "p1", "prompt": "결과 알려줘"}, env)
+        p1_out = {}
+
+        def run_slow():
+            p1_out["res"] = self._display("cc", "보통 one week 걸립니다.\n", env, index=0)
+
+        th = threading.Thread(target=run_slow)
+        th.start()
+        time.sleep(0.35)
+        # Batch 2 runs while Batch 1 is still rewriting and opens a code fence
+        self.assertIsNone(self._display("cc", "```python\nx = 1\n", env, index=1))
+        th.join(timeout=15)
+        self.assertEqual(p1_out["res"]["hookSpecificOutput"]["displayContent"], "보통 일주일 걸립니다.\n")
+        name = "display-%s.json" % hashlib.sha1(b"cc").hexdigest()[:16]
+        with open(os.path.join(self.data, name), encoding="utf-8") as fh:
+            ds = json.load(fh)
+        self.assertEqual(ds.get("fence"), "```")
+        self.assertIn("x = 1", ds.get("acc", ""))
+        self.assertEqual(ds.get("fails"), 0)
+        # Batch 3 inside the open fence stays code
+        self.assertIsNone(self._display("cc", "check = True\n```\n", env, index=2))
+
+    def test_save_prunes_old_unfixed_and_pending_files(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home}
+        old = time.time() - 8 * 86400
+        old_unfixed = os.path.join(self.data, "unfixed-old.jsonl")
+        old_pending = os.path.join(self.data, "pending-old-1-1")
+        fresh_pending = os.path.join(self.data, "pending-fresh-1-1")
+        for p in (old_unfixed, old_pending, fresh_pending):
+            open(p, "w").close()
+        os.utime(old_unfixed, (old, old))
+        os.utime(old_pending, (old, old))
+        self.run_hook("prompt", {"session_id": "pr1", "prompt": "확인해줘"}, env)
+        self.assertFalse(os.path.exists(old_unfixed))
+        self.assertFalse(os.path.exists(old_pending))
+        self.assertTrue(os.path.exists(fresh_pending))
+
+    def test_short_prompt_ok_ignores_assistant_tokens_and_tool_results(self):
+        env = {"CLAUDE_PLUGIN_DATA": self.data, "CLAUDE_CONFIG_DIR": self.home}
+        self.run_hook("prompt", {"session_id": "ok1", "prompt": "ok"}, env)
+        tr = os.path.join(self.data, "ok1.jsonl")
+        with open(tr, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": "ok"}}) + "\n")
+            fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant",
+                                "content": [{"type": "text", "text": "Let me inspect the kernel output now."}],
+                                "usage": {"output_tokens": 42}}}) + "\n")
+            fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "content": "Access is denied by the kernel debugger."},
+                {"type": "tool_result", "content": "status: ok"},
+            ]}}) + "\n")
+        tool_out = self.run_hook("tool", {"session_id": "ok1", "transcript_path": tr}, env)
+        self.assertIn("한국어가 아니었다", tool_out["hookSpecificOutput"]["additionalContext"])
+        stop_out = self.run_hook("stop", {"session_id": "ok1", "stop_hook_active": False, "transcript_path": tr,
+                                          "last_assistant_message": '결과는 "Access is denied by the kernel debugger." 입니다.'}, env)
+        self.assertIsNone(stop_out)
+
 
 class SentenceEndWords(unittest.TestCase):
     def test_word_before_period_is_checked(self):
@@ -2288,6 +2372,58 @@ class ArtifactCheck(unittest.TestCase):
         for name in ("README.md", "README.ko.md"):
             with open(os.path.join(ROOT, name), encoding="utf-8") as fh:
                 self.assertEqual(E.check_artifact(fh.read(), path=name), [], name)
+
+
+class AuditRegressions(unittest.TestCase):
+    def test_code_block_does_not_flip_language_and_blank_lines_keep_short_latin(self):
+        msg = ("이 코드 왜 안 돼?\n\n```python\n"
+               "# This function computes the total score\n"
+               "def compute_total(items):\n"
+               "    return sum(items)\n```")
+        target, _, _ = E.resolve_turn({}, "cb", msg, default="ko")
+        self.assertEqual(target, "ko")
+
+        memo = {"sticky": {}, "last": {"bl": "ko"}}
+        q_blank = "> 先日はありがとうございました。\n\n> ご検討のほどよろしくお願いいたします。\n\ncontinue"
+        self.assertEqual(E.resolve_turn(memo, "bl", q_blank, default="ko")[0], "ko")
+        c_blank = "```\nfoo bar baz\n\nqux quux\n```\ncontinue"
+        self.assertEqual(E.resolve_turn(memo, "bl", c_blank, default="ko")[0], "ko")
+
+    def test_one_off_command_preserves_existing_sticky(self):
+        memo = {}
+        self.assertEqual(E.resolve_turn(memo, "st", "앞으로는 영어로 대답해줘", default="ko")[0], "en")
+        self.assertEqual(E.resolve_turn(memo, "st", "이번에는 한국어로 답해줘", default="ko")[0], "ko")
+        self.assertEqual(E.resolve_turn(memo, "st", "연봉 협상 팁 알려줘", default="ko")[0], "en")
+
+    def test_marathi_mongolian_and_kazakh_detection(self):
+        self.assertEqual(E.detect_language("हे खूप छान आहे आणि सोपे नाही"), "mr")
+        self.assertEqual(E.detect_language("Энэ яаж ажилладаг вэ? Өдөр бүр."), "mn")
+        self.assertEqual(E.detect_language("Энэ бол сайн байна"), "mn")
+        self.assertEqual(E.detect_language("Бұл менің кітабым, қалайсыз? Және бұл өте жақсы."), "kk")
+        self.assertEqual(E.detect_language("Привіт, як справи? Це дуже важливе питання."), "uk")
+
+    def test_rewrite_cache_thread_safety(self):
+        E._REWRITE_CACHE.clear()
+        self.addCleanup(E._REWRITE_CACHE.clear)
+        errs = []
+
+        def worker(tid):
+            try:
+                for i in range(600):
+                    k = ("ko", ("ko",), f"{tid}-{i % 200}")
+                    E._cache_put(k, "값")
+                    E._cache_has(k)
+                    E._cache_get(k)
+            except Exception as exc:
+                errs.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errs, [])
+        self.assertLessEqual(len(E._REWRITE_CACHE), E._CACHE_MAX)
 
 
 if __name__ == "__main__":

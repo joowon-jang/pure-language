@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.12
+
+Core engines (`engine/core.py`, `js/engine.mjs`): `_instruction_language` / `instructionLanguage` now ignores fenced and indented code blocks; `_short_latin` / `shortLatin` reads cleaned prose so blank lines inside quotes or code blocks no longer break it; one-off language commands (`이번에는`, `this time`) preserve an existing session sticky language; fixed Marathi (`mr`), Mongolian (`mn`), and Kazakh (`kk`) detection (and Python/JS parity); added `foreign_sentence_hits` / `has_foreign_sentence` and locked `_REWRITE_CACHE` for multi-threaded Hermes gateways.
+Adapters & settings (`js/common.mjs`, `js/openclaw.mjs`, `js/pi-extension.mjs`, `js/settings.mjs`, `hooks/run.py`): Pi/Oh My Pi, OpenClaw, DeepSeek Harness, and Claude Code `MessageDisplay` no longer bypass standalone foreign-sentence rewrites on early return; OpenClaw's revise pass only advertises explicitly requested languages in the guard; `js/settings.mjs` lets `PURE_LANGUAGE_CONFIG` override inline config, skips nullish inline entries, and trims `rewrite_model`; Pi/Oh My Pi attach `artifact_check: "warn"` advisories via `tool_result` while OpenClaw falls back to logging in `pure-language.log`; Claude Code `MessageDisplay` merges breaker state onto the latest `display-*.json` instead of clobbering concurrent batches' `fence`/`acc`/`message`, `_save` prunes old `unfixed-` and `pending-` files, and `_turn_lines` matches user prompt entries only (fixing short prompts such as `ok`).
+Docs & manifest (`openclaw.plugin.json`, `README.md`, `README.ko.md`): documented OpenClaw's `artifact_check: "warn"` log-only behavior and updated the outdated Claude Code note in `README.ko.md`.
+
 ## 0.3.11
 
 Core engines (`engine/core.py`, `js/engine.mjs`): added opt-in, pure `check_artifact` / `checkArtifact`, `extract_artifact_edits` / `extractArtifactEdits`, and `artifact_feedback` / `artifactFeedback` to detect accidental intra-unit mixed-script leaks in edited documents (with Markdown table cell splitting and frontmatter/code/quote/gloss/arrow masking), line-leading/block code comments, and single-line string literals, ignoring Latin words and unchanged `old_text` lines/tokens.

@@ -220,8 +220,13 @@ export default function pureLanguage(pi) {
     const sid = sessionOf(ctx);
     turns.addTool(sid, toolText([event.content, event.details, event.result]).join("\n"));
     const dirs = _agentDirs(isOmp());
-    checkToolArtifacts(event?.toolName || event?.name, event?.input ?? event?.args ?? event?.arguments,
+    const art = checkToolArtifacts(event?.toolName || event?.name, event?.input ?? event?.args ?? event?.arguments,
       turns.get(sid), cfg, { sessionId: sid, logPath: join(dirs[dirs.length - 1], "pure-language.log") });
+    if (art) {
+      if (Array.isArray(event?.content)) return { content: [...event.content, { type: "text", text: art }] };
+      if (typeof event?.content === "string") return { content: event.content.trimEnd() ? `${event.content.trimEnd()}\n\n${art}` : art };
+      return { content: [{ type: "text", text: art }] };
+    }
   });
 
   async function fix(message, ctx) {

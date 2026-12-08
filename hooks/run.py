@@ -109,7 +109,7 @@ def _save(session, data):
     cutoff = time.time() - 7 * 86400
     for name in os.listdir(_data_dir()):
         p = os.path.join(_data_dir(), name)
-        if name.startswith(("session-", "note-", "display-")):
+        if name.startswith(("session-", "note-", "display-", "unfixed-", "pending-")):
             try:
                 if os.path.getmtime(p) < cutoff:
                     os.remove(p)
@@ -238,6 +238,35 @@ def _find_tool(node, out):
             _find_tool(x, out)
 
 
+def _user_text(node, out):
+    """User prompt text in Claude Code and Codex transcript lines (ignoring tool results and assistant text)."""
+    if isinstance(node, list):
+        for x in node:
+            _user_text(x, out)
+    elif isinstance(node, dict):
+        t = node.get("type")
+        if t in _TOOL_TYPES or t == "assistant" or node.get("role") == "assistant":
+            return
+        if t == "user_message" and isinstance(node.get("message"), str):
+            out.append(node["message"])
+            return
+        if node.get("role") == "user" or (t == "user" and isinstance(node.get("message"), dict)):
+            target = node.get("message") if "content" not in node and isinstance(node.get("message"), dict) else node
+            content = target.get("content")
+            if isinstance(content, str):
+                out.append(content)
+            elif isinstance(content, list):
+                for b in content:
+                    if not isinstance(b, dict) or b.get("type") in _TOOL_TYPES:
+                        continue
+                    if b.get("type") in ("text", "input_text") and isinstance(b.get("text"), str):
+                        out.append(b["text"])
+            return
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                _user_text(v, out)
+
+
 def _turn_lines(path, prompt, tail=4_000_000, strict=False):
     """Transcript lines (JSON) since the user's last prompt; Claude Code and Codex both
     write JSON lines. Best effort: any error -> []. With ``strict``, [] when the prompt is
@@ -252,8 +281,17 @@ def _turn_lines(path, prompt, tail=4_000_000, strict=False):
         return []
     key = (prompt or "").strip()[:200]
     if key:
+        escaped = json.dumps(key, ensure_ascii=False)[1:-1]
         for i in range(len(lines) - 1, -1, -1):
-            if key in lines[i] or json.dumps(key, ensure_ascii=False)[1:-1] in lines[i]:
+            raw = lines[i]
+            if key not in raw and escaped not in raw:
+                continue
+            try:
+                texts = []
+                _user_text(json.loads(raw), texts)
+            except ValueError:
+                continue
+            if any(key in t for t in texts):
                 return lines[i:]
     return [] if strict else lines
 
@@ -550,7 +588,7 @@ def _fence_after(text, fence):
     return fence
 
 
-def _claude_rewriter(cfg, ds, session, base=None):
+def _claude_rewriter(cfg, ds, session, base=None, outcome=None):
     """The engine's rewriter, through the user's own ``claude`` (their login and quota):
     a small model with no tools, no settings (so no hooks) and no saved session."""
     exe = os.environ.get("CLAUDE_CODE_EXECPATH") or shutil.which("claude")
@@ -628,14 +666,35 @@ def _claude_rewriter(cfg, ds, session, base=None):
             E.write_log(log_path, session, [("[%s] rewrite-failed" % target, "%d/%d" % (len(why), len(results)), w)
                                             for w in dict.fromkeys(why)])
         if len(why) == len(results):
-            ds["fails"] = ds.get("fails", 0) + 1
-            if ds["fails"] >= _TRIP_AFTER:
-                ds["fails"], ds["paused_until"] = 0, time.time() + _PAUSE
+            if outcome is not None:
+                outcome["failed"] = True
+            else:
+                ds["fails"] = ds.get("fails", 0) + 1
+                if ds["fails"] >= _TRIP_AFTER:
+                    ds["fails"], ds["paused_until"] = 0, time.time() + _PAUSE
             raise RuntimeError("model rewrite failed: %s" % why[0])
-        ds["fails"] = 0
+        if outcome is not None:
+            outcome["ok"] = True
+        else:
+            ds["fails"] = 0
         # a chunk that did not answer keeps its lines as written
         return [l for (got, _), part in zip(results, chunks) for l in (got if got is not None else part)]
     return rewrite
+
+
+def _display_save_breaker(session, fallback, outcome):
+    """Merge breaker outcome onto the latest display state so concurrent batches do not
+    clobber each other's ``fence``, ``acc``, or ``message``."""
+    if "failed" not in outcome and "ok" not in outcome:
+        return
+    latest = _display_load(session) or dict(fallback)
+    if outcome.get("failed"):
+        latest["fails"] = latest.get("fails", 0) + 1
+        if latest["fails"] >= _TRIP_AFTER:
+            latest["fails"], latest["paused_until"] = 0, time.time() + _PAUSE
+    else:
+        latest["fails"] = 0
+    _display_save(session, latest)
 
 
 def _chunks(lines, size=4, most=6):
@@ -678,19 +737,22 @@ def on_display(data, codex):
     lang = E.wrong_language(ds["acc"], target, kw["allowed"], min_letters=12)
     if lang:
         return _display_whole(data, cfg, base, session, ds, text, head, delta, lang, kw)
-    if not E.leaks(text, user, user_cjk, **kw):
+    check_foreign = cfg["rewrite"] and cfg["local_fix"] != "first"
+    if not E.leaks(text, user, user_cjk, **kw) and not (check_foreign and E.has_foreign_sentence(text, **kw)):
         return _display_save(session, ds)
     context = _turn_tool_output(data.get("transcript_path"), turn.get("text", ""))
-    if not E.leaks(text, user, user_cjk, context=context, **kw):
+    if (not E.leaks(text, user, user_cjk, context=context, **kw)
+            and not (check_foreign and E.has_foreign_sentence(text, context=context, **kw))):
         return _display_save(session, ds)
     _display_save(session, ds)
     marker = _pending_start(session)
+    outcome = {}
     try:
-        fixed, hits = E.clean(text, user, user_cjk, rewriter=_claude_rewriter(cfg, ds, session, base),
+        fixed, hits = E.clean(text, user, user_cjk, rewriter=_claude_rewriter(cfg, ds, session, base, outcome),
                               max_lines=cfg["max_lines"], context=context, local_first=cfg["local_fix"] == "first",
                               mark=cfg["mark"], retry_within=float(cfg["timeout"]), **kw)
     finally:
-        _display_save(session, ds)
+        _display_save_breaker(session, ds, outcome)
         _pending_end(marker)
     _display_emit(cfg, base, session, target, head, delta, fixed, hits)
 
@@ -703,9 +765,10 @@ def _display_whole(data, cfg, base, session, ds, text, head, delta, lang, kw):
     marker = _pending_start(session)
     hits = []
     fixed = text
+    outcome = {}
     try:
         fixed = E._whole_rewrite(text, kw["target"], kw["allowed"], kw["user_text"],
-                                 _claude_rewriter(cfg, ds, session, base), lang, hits,
+                                 _claude_rewriter(cfg, ds, session, base, outcome), lang, hits,
                                  limit=max(60, int(cfg["max_lines"])))
     finally:
         before, after = text.split("\n"), fixed.split("\n")
@@ -713,7 +776,7 @@ def _display_whole(data, cfg, base, session, ds, text, head, delta, lang, kw):
                 if i < len(after) and after[i] == before[i] and before[i].strip()
                 and not (head and i == 0)]
         _unfixed_add(session, data.get("prompt_id") or "", left)
-        _display_save(session, ds)
+        _display_save_breaker(session, ds, outcome)
         _pending_end(marker)
     _display_emit(cfg, base, session, kw["target"], head, delta, fixed, hits)
 

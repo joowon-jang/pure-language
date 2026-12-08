@@ -2,7 +2,7 @@
   "id": "pure-language",
   "name": "Pure Language",
   "description": "Keeps every answer in the conversation's language: no stray foreign words or characters.",
-  "version": "0.3.11",
+  "version": "0.3.12",
   "categories": [
     "other"
   ],
@@ -125,7 +125,8 @@
           "off",
           "log",
           "warn"
-        ]
+        ],
+        "description": "Inspect edited files for mixed scripts without changing them: off (disabled), log (record snippets to pure-language.log), or warn (falls back to pure-language.log on OpenClaw, which does not attach tool-call advisories)"
       }
     }
   },

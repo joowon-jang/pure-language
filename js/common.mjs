@@ -213,9 +213,10 @@ export const unresolvedHits = (hits) => hits.filter((h) => /(?:mark|rewrite)$/.t
 export async function cleanAnswer(text, turn, cfg, rewriter) {
   const opts = { ...engineOpts(turn, cfg), localFirst: cfg.local_fix === "first", mark: Boolean(cfg.mark) };
   const local = E.cleanLocal(text, opts, false);
-  if (!local.hits.length) return { text: local.text, hits: [], left: [] };
+  const hasForeign = cfg.local_fix !== "first" && Boolean(cfg.rewrite && rewriter) && E.hasForeignSentence(text, opts);
+  if (!local.hits.length && !hasForeign) return { text: local.text, hits: [], left: [] };
   const needsModel = cfg.local_fix !== "first"
-    ? local.unresolved || local.hits.some((h) => h[0] !== "cjk-gloss")
+    ? local.unresolved || hasForeign || local.hits.some((h) => h[0] !== "cjk-gloss")
     : local.unresolved;
   const useModel = cfg.rewrite && rewriter && needsModel;
   if (!useModel) {
@@ -313,8 +314,10 @@ export function checkToolArtifacts(toolName, toolInput, turn, cfg, opts = {}) {
     const hits = E.checkArtifact(newText, { oldText, path, allowed });
     if (!hits.length) continue;
     debug("artifact", path || "<doc>", hits.map((h) => `${h[0]}:${h[1]}`).join(","));
-    if (opts.logPath && (mode === "log" || cfg?.log)) writeArtifactLog(opts.logPath, opts.sessionId, path, hits);
-    if (mode === "warn") {
+    if (opts.logPath && (mode === "log" || cfg?.log || (mode === "warn" && opts.logOnly))) {
+      writeArtifactLog(opts.logPath, opts.sessionId, path, hits);
+    }
+    if (mode === "warn" && !opts.logOnly) {
       const msg = E.artifactFeedback(hits, path, target);
       if (msg) advisories.push(msg);
     }

@@ -92,7 +92,8 @@ export default {
       if (prev && ((ctx?.runId && prev.runId === ctx.runId) ||
           (prev.asked && (norm(msg).startsWith("[pure-language]") || norm(event.prompt).startsWith("[pure-language]"))))) {
         debug("before_prompt_build", key, "extra pass, language kept:", prev.target);
-        return prev.skip ? undefined : { appendContext: E.guardFor(prev.target, prev.allowed, true) };
+        const req = E.requestedLanguages(prev.text || "");
+        return prev.skip ? undefined : { appendContext: E.guardFor(prev.target, new Set([prev.target, ...req]), true) };
       }
       const guard = turns.start(key, msg, cfg);
       const t = turns.get(key);
@@ -106,7 +107,7 @@ export default {
       const key = keyOf(ctx, event);
       turns.addTool(key, toolText([event.result, event.output, event.content]).join("\n"));
       checkToolArtifacts(event?.toolName || event?.name, event?.params ?? event?.input ?? event?.args ?? event?.arguments,
-        turns.get(key), cfg, { sessionId: key, logPath: join(stateDir(), "pure-language.log") });
+        turns.get(key), cfg, { sessionId: key, logPath: join(stateDir(), "pure-language.log"), logOnly: true });
     });
 
     api.on("before_agent_finalize", async (event, ctx) => {
@@ -116,10 +117,13 @@ export default {
       // The transcript stores the reply before this hook runs, so a reply that leaks is
       // written again by the model in one more pass (the rejected draft is not delivered).
       // cfg.local_fix "first": only what the word tables cannot fix triggers that pass.
-      const local = E.cleanLocal(text, engineOpts(turn, cfg), false);
-      if (local.hits.length) turn.leaked = true;
-      const due = cfg.local_fix === "first" ? unresolvedHits(local.hits) : local.hits.filter((h) => h[0] !== "rewritten");
-      debug("before_agent_finalize", keyOf(ctx, event), `hits=${local.hits.length}`, `due=${due.length}`);
+      const opts = engineOpts(turn, cfg);
+      const local = E.cleanLocal(text, opts, false);
+      const foreignHits = cfg.local_fix !== "first" ? E.foreignSentenceHits(text, opts) : [];
+      const allHits = [...local.hits, ...foreignHits];
+      if (allHits.length) turn.leaked = true;
+      const due = cfg.local_fix === "first" ? unresolvedHits(local.hits) : allHits.filter((h) => h[0] !== "rewritten");
+      debug("before_agent_finalize", keyOf(ctx, event), `hits=${allHits.length}`, `due=${due.length}`);
       if (!due.length) return;
       if (!event.stopHookActive && !turn.asked && worthAsking(due, cfg)) {
         turn.asked = true;

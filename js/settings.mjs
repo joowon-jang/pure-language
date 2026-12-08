@@ -16,27 +16,31 @@ export const DEFAULTS = {
   tool_reminder: true,    // OpenCode / DeepSeek Harness: append a one-line language rule after tool results
   stream_buffer: true,    // DeepSeek Harness: buffer each text block in llm/stream so leaks are fixed before display
   mark: false,            // put ⚠ after a leak neither the model nor the rules could fix (default: leave as written)
-  log: false,             // reserved; the JavaScript adapters do not write logs
+  log: false,             // write artifact_check hit snippets to pure-language.log
   artifact_check: "off",  // "off" | "log" | "warn": check edited files for mixed scripts
 };
 
-/** Merge JSON files (later wins) and an inline object over DEFAULTS. */
+/** Merge JSON files (later wins), inline settings, and PURE_LANGUAGE_CONFIG over DEFAULTS. */
 export function loadSettings(paths = [], inline = null) {
   const cfg = { ...DEFAULTS };
   const env = process.env.PURE_LANGUAGE_CONFIG;
-  const merge = (data) => {
+  const merge = (data, skipNullish = false) => {
     if (data && typeof data === "object" && !Array.isArray(data)) {
-      for (const [k, v] of Object.entries(data)) if (k in DEFAULTS) cfg[k] = v;
+      for (const [k, v] of Object.entries(data)) {
+        if (k in DEFAULTS && (!skipNullish || (v !== null && v !== undefined))) cfg[k] = v;
+      }
     }
   };
-  for (const p of [...paths, ...(env ? [env] : [])]) {
+  const mergeFile = (p) => {
     try {
       merge(JSON.parse(readFileSync(p, "utf8")));
     } catch {
       /* missing or invalid file: ignore */
     }
-  }
-  merge(inline);
+  };
+  for (const p of paths) mergeFile(p);
+  merge(inline, true);
+  if (env) mergeFile(env);
   const int = (v, d) =>
     typeof v === "boolean" || v === null || v === "" || typeof v === "object" || !Number.isFinite(Number(v))
       ? d
@@ -45,7 +49,7 @@ export function loadSettings(paths = [], inline = null) {
   cfg.max_lines = Math.max(1, int(cfg.max_lines, DEFAULTS.max_lines));
   cfg.stop_min_hits = Math.max(1, int(cfg.stop_min_hits, DEFAULTS.stop_min_hits));
   cfg.default_language = normalizeLanguage(cfg.default_language);
-  if (typeof cfg.rewrite_model !== "string") cfg.rewrite_model = "";
+  cfg.rewrite_model = typeof cfg.rewrite_model === "string" ? cfg.rewrite_model.trim() : "";
   if (cfg.stop_action !== "rewrite" && cfg.stop_action !== "off") cfg.stop_action = "rewrite";
   if (cfg.local_fix !== "fallback" && cfg.local_fix !== "first") cfg.local_fix = "fallback";
   if (cfg.artifact_check !== "off" && cfg.artifact_check !== "log" && cfg.artifact_check !== "warn") {

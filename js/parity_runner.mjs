@@ -45,6 +45,7 @@ for (const c of cases) {
     else if (c.op === "artifact") out.push(E.checkArtifact(c.new_text, { oldText: c.old_text || "", path: c.path || "", allowed: c.allowed || [] }));
     else if (c.op === "artifact_edits") out.push(E.extractArtifactEdits(c.tool_name || "", c.tool_input));
     else if (c.op === "artifact_feedback") out.push(E.artifactFeedback(c.hits || [], c.path || "", c.target || "ko"));
+    else if (c.op === "foreign_sentences") out.push(E.foreignSentenceHits(c.text, { target: c.target, allowed: c.allowed, context: c.context || "" }));
     else out.push(null);
   } catch (e) {
     out.push({ error: String(e && e.stack || e) });

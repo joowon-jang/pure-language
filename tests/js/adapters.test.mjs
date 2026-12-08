@@ -1,7 +1,7 @@
 // Adapter tests with fake hosts: node --test tests/js/
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import piExt, { _setAiForTests, _agentDirs } from "../../js/pi-extension.mjs";
@@ -1226,4 +1226,148 @@ test("opencode v2 & dsh: artifact_check log vs warn modes", async () => {
     rmSync(ocDir, { recursive: true, force: true });
     rmSync(dshDir, { recursive: true, force: true });
   }
+});
+
+test("foreign sentences inside Korean reply are rewritten across cleanAnswer, Pi, OpenClaw, and DSH", async () => {
+  E._clearRewriteCache();
+  const text = "검토 결과입니다. 확인을 마쳤습니다.\nMy change did not add the second notification at all.";
+  const turn = { target: "ko", allowed: new Set(["ko"]), skip: false, text: "검토해줘", userWords: new Set(), userCjk: new Set(), tools: [] };
+  const cfg = { rewrite: true, local_fix: "fallback", max_lines: 20, mark: false };
+  const ca = await cleanAnswer(text, turn, cfg, async (ls) => ls.map(() => "내 변경은 두 번째 알림을 추가하지 않았습니다."));
+  assert.equal(ca.text, "검토 결과입니다. 확인을 마쳤습니다.\n내 변경은 두 번째 알림을 추가하지 않았습니다.");
+
+  E._clearRewriteCache();
+  _setAiForTests(fakeAi((c) => JSON.stringify({ lines: linesOf(c).map(() => "내 변경은 두 번째 알림을 추가하지 않았습니다.") })));
+  const pi = fakePi();
+  piExt(pi);
+  const c = ctx("s-fs");
+  await pi.h.before_agent_start[0]({ reason: "prompt", prompt: "검토해줘", systemPrompt: [] }, c);
+  const piOut = await pi.h.assistant_message[0]({ message: { role: "assistant", content: [{ type: "text", text }] } }, c);
+  assert.equal(piOut.content[0].text, "검토 결과입니다. 확인을 마쳤습니다.\n내 변경은 두 번째 알림을 추가하지 않았습니다.");
+
+  E._clearRewriteCache();
+  const oc = fakeOpenClaw(async () => ({ stopReason: "stop", text: JSON.stringify({ lines: ["내 변경은 두 번째 알림을 추가하지 않았습니다."] }) }));
+  const ocCtx = { sessionKey: "oc-fs" };
+  oc.before_prompt_build[0]({ prompt: "검토해줘", messages: [] }, ocCtx);
+  const fin = await oc.before_agent_finalize[0]({ sessionKey: "oc-fs", stopHookActive: false, lastAssistantMessage: text }, ocCtx);
+  assert.equal(fin.action, "revise");
+  const sent = await oc.message_sending[0]({ to: "u", content: text }, ocCtx);
+  assert.equal(sent.content, "검토 결과입니다. 확인을 마쳤습니다.\n내 변경은 두 번째 알림을 추가하지 않았습니다.");
+
+  E._clearRewriteCache();
+  const dshHost = fakeDshHost({}, {
+    sessionId: "dsh-fs",
+    adapterStream: async function* (req) {
+      if (req.purpose === "pure-language-rewrite") {
+        yield { type: "text-delta", index: 0, text: JSON.stringify({ lines: ["내 변경은 두 번째 알림을 추가하지 않았습니다."] }) };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
+      yield { type: "block-start", index: 0, blockType: "text" };
+      yield { type: "text-delta", index: 0, text };
+      yield { type: "block-end", index: 0, block: { type: "text", text } };
+      yield { type: "finish", reason: { kind: "stop" } };
+    },
+  });
+  dshHost.emitInbox(dshHost.userMsg("검토해줘"));
+  const chunks = await collectChunks(dshHost.runStream({ provider: "p", model: "m", sessionId: "dsh-fs" }));
+  assert.equal(chunks.find((ch) => ch.type === "block-end").block.text, "검토 결과입니다. 확인을 마쳤습니다.\n내 변경은 두 번째 알림을 추가하지 않았습니다.");
+});
+
+test("openclaw revise pass does not advertise pasted quote languages in guard", async () => {
+  const oc = fakeOpenClaw(async () => { throw new Error("no auth"); });
+  const c = { sessionKey: "oc-quote" };
+  oc.before_prompt_build[0]({ prompt: "> 先日はありがとうございました。\n> ご検討のほどよろしくお願いいたします。\n이 메일 무슨 뜻이야?", messages: [] }, c);
+  const fin = await oc.before_agent_finalize[0]({ sessionKey: "oc-quote", stopHookActive: false, lastAssistantMessage: "보통 one week 걸립니다." }, c);
+  assert.equal(fin.action, "revise");
+  const again = oc.before_prompt_build[0]({ prompt: fin.retry.instruction, currentUserMessage: "", messages: [] }, c);
+  assert.match(again.appendContext, /한국어/);
+  assert.doesNotMatch(again.appendContext, /일본어|Japanese/);
+});
+
+test("loadSettings: PURE_LANGUAGE_CONFIG overrides inline, ignores nullish inline, and trims rewrite_model", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pl-cfg-"));
+  const filePath = join(dir, "base.json");
+  const envPath = join(dir, "env.json");
+  const prevEnv = process.env.PURE_LANGUAGE_CONFIG;
+  try {
+    writeFileSync(filePath, JSON.stringify({ default_language: "ko", timeout: 10, rewrite_model: "  anthropic/haiku  " }));
+    writeFileSync(envPath, JSON.stringify({ default_language: "ja", timeout: 12 }));
+    process.env.PURE_LANGUAGE_CONFIG = "";
+    const withNulls = loadSettings([filePath], { default_language: undefined, timeout: null });
+    assert.equal(withNulls.default_language, "ko");
+    assert.equal(withNulls.timeout, 10);
+    assert.equal(withNulls.rewrite_model, "anthropic/haiku");
+
+    process.env.PURE_LANGUAGE_CONFIG = envPath;
+    const overridden = loadSettings([filePath], { default_language: "fr", timeout: 20 });
+    assert.equal(overridden.default_language, "ja");
+    assert.equal(overridden.timeout, 12);
+  } finally {
+    if (prevEnv === undefined) delete process.env.PURE_LANGUAGE_CONFIG;
+    else process.env.PURE_LANGUAGE_CONFIG = prevEnv;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pi/omp and openclaw artifact_check warn handling", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pl-art-hosts-"));
+  const prevPi = process.env.PI_CODING_AGENT_DIR;
+  const prevOc = process.env.OPENCLAW_STATE_DIR;
+  try {
+    process.env.PI_CODING_AGENT_DIR = dir;
+    writeFileSync(join(dir, "pure-language.json"), JSON.stringify({ default_language: "ko", artifact_check: "warn", log: false }));
+    const pi = fakePi();
+    piExt(pi);
+    const c = ctx("pi-art");
+    await pi.h.before_agent_start[0]({ reason: "prompt", prompt: "고쳐줘", systemPrompt: [] }, c);
+    const resArr = await pi.h.tool_result[0]({
+      toolName: "edit",
+      input: { file_path: "a.py", old_string: "x", new_string: "# 데이터를 处理한다" },
+      content: [{ type: "text", text: "ok" }],
+    }, c);
+    assert.equal(resArr.content.length, 2);
+    assert.match(resArr.content[1].text, /`a\.py`/);
+    assert.match(resArr.content[1].text, /`处理`/);
+
+    process.env.OPENCLAW_STATE_DIR = dir;
+    const ocApi = {};
+    openclaw.register({
+      pluginConfig: { default_language: "ko", artifact_check: "warn", log: false },
+      runtime: { llm: { complete: async () => ({ stopReason: "stop", text: "{}" }) } },
+      on: (n, fn) => ((ocApi[n] ??= []).push(fn)),
+    });
+    const ocCtx = { sessionKey: "oc-art" };
+    ocApi.before_prompt_build[0]({ prompt: "고쳐줘", messages: [] }, ocCtx);
+    ocApi.after_tool_call[0]({
+      toolName: "write",
+      params: { file_path: "b.md", content: "여기는 处理입니다." },
+      result: "ok",
+    }, ocCtx);
+    assert.match(readFileSync(join(dir, "pure-language.log"), "utf8"), /\[b\.md\] artifact-doc\t处理/);
+  } finally {
+    if (prevPi === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevPi;
+    if (prevOc === undefined) delete process.env.OPENCLAW_STATE_DIR;
+    else process.env.OPENCLAW_STATE_DIR = prevOc;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("js engine: trailing code block, blank-line continue, sticky one-off, and mr/mn/kk detection", () => {
+  const cb = "이 코드 왜 안 돼?\n\n```python\n# This function computes the total score\ndef compute_total(items):\n    return sum(items)\n```";
+  assert.equal(E.resolveTurn({}, "cb", cb, "ko").target, "ko");
+  assert.equal(E.resolveTurn({ sticky: {}, last: { s: "ko" } }, "s", "> 先日はありがとうございました。\n\n> ご検討のほどよろしくお願いいたします。\n\ncontinue", "ko").target, "ko");
+  assert.equal(E.resolveTurn({ sticky: {}, last: { s: "ko" } }, "s", "```\nfoo bar baz\n\nqux quux\n```\ncontinue", "ko").target, "ko");
+
+  const memo = {};
+  assert.equal(E.resolveTurn(memo, "st", "앞으로는 영어로 대답해줘", "ko").target, "en");
+  assert.equal(E.resolveTurn(memo, "st", "이번에는 한국어로 답해줘", "ko").target, "ko");
+  assert.equal(E.resolveTurn(memo, "st", "연봉 협상 팁 알려줘", "ko").target, "en");
+
+  assert.equal(E.detectLanguage("हे खूप छान आहे आणि सोपे नाही"), "mr");
+  assert.equal(E.detectLanguage("Энэ яаж ажилладаг вэ? Өдөр бүр."), "mn");
+  assert.equal(E.detectLanguage("Энэ бол сайн байна"), "mn");
+  assert.equal(E.detectLanguage("Бұл менің кітабым, қалайсыз? Және бұл өте жақсы."), "kk");
+  assert.equal(E.detectLanguage("Привіт, як справи? Це дуже важливе питання."), "uk");
 });
